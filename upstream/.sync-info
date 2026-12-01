@@ -1,5 +1,5 @@
-commit=33f5e797836ac91d958022e9f4ca53c30d0432ec
-timestamp=2026-11-26T10:41:47Z
+commit=52451d369aee3215411a30abfad22304395cf0e1
+timestamp=2026-12-01T18:59:52Z
 upstream_url=https://github.com/aimod-cc/Agent2API
 upstream_branch=main
-version=3.5.1
+version=3.6.1
