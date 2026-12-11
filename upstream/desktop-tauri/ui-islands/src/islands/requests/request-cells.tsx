@@ -24,12 +24,14 @@ import {
   phaseTitleOf,
 } from './request-phase'
 import { ProcessSignalIcon, UpwardMapArrowIcon, type SignalIconKind } from './request-signal-icons'
+import { describeLocalDirectSource, useClientDeviceIdentity } from './local-direct-device'
 
 export type RequestEntry = {
   rowId?: number
   id?: string; ts?: number; status?: number; error?: string | null
   provider?: string; providerLabel?: string; accountId?: string; accountName?: string
   model?: string; clientModel?: string; upstreamModel?: string
+  downstreamRequestId?: string; upstreamRequestId?: string
   clientReasoning?: string; upstreamReasoning?: string
   clientProtocol?: string; upstreamProtocol?: string
   durationMs?: number; firstResponseMs?: number | null
@@ -60,6 +62,7 @@ export type RequestEntry = {
   clientEvidence?: import('../../../../ui-shared/client-identification').ClientEvidence
   apiKeyId?: string; apiKeyName?: string; apiKeySource?: string
   origin?: string
+  deviceId?: string; deviceName?: string
 }
 
 export type VisibleColumn = {
@@ -431,6 +434,7 @@ export function RequestCell({
   onOpenDetail: (entry: RequestEntry) => void
 }): React.ReactNode {
   const pricing = usePricingDisplay()
+  const currentDevice = useClientDeviceIdentity()
   const { align, key } = column
   const base = column.sel.slice(1) + (key === 'dur' || key === 'speed' || key === 'billing' ? ' req-num' : '')
   const className = `${base} ta-${align}`
@@ -477,15 +481,18 @@ export function RequestCell({
       const clientTitle = entry.clientEvidence?.userAgent || entry.clientUserAgent || t('来源客户端：{client}', { client: clientLabel })
       const testSub = keyLabel && keyLabel !== clientLabel ? keyLabel : t('面板内置')
       const showKeySub = keyLabel && keyLabel !== clientLabel
+      const localDirectInfo = entry.origin === 'local_direct'
+        ? describeLocalDirectSource(entry, currentDevice, t)
+        : null
       return (
         <span key={key} className={className}>
           <ClientBrand entry={entry} label={clientLabel} title={clientTitle} />
-          {entry.origin === 'local_direct' ? (
+          {localDirectInfo ? (
             <span
               className='req-sub-indent'
-              title={t('本机直接发起（未经过本网关），由本地记录采集统计')}
+              title={localDirectInfo.tooltip}
             >
-              {t('本机直连')}
+              {localDirectInfo.shortLabel}
             </span>
           ) : entry.isTest ? (
             <span
@@ -529,6 +536,21 @@ export function RequestCell({
             <span className='req-acct req-sub-indent is-empty'
               title={t('请求在任何账号接手之前就失败了')}>—</span>
           )}
+        </span>
+      )
+    }
+
+    case 'id': {
+      const upstream = String(entry.upstreamRequestId ?? '').trim()
+      const downstream = String(entry.downstreamRequestId ?? '').trim()
+      const shorten = (value: string) => value.length > 22 ? `${value.slice(0, 22)}…` : value
+      if (!upstream && !downstream) {
+        return <span key={key} className={`${className} font-mono text-[11px]`}>—</span>
+      }
+      return (
+        <span key={key} className={`${className} flex flex-col gap-0.5 font-mono text-[10.5px]`}>
+          {upstream ? <span title={`${t('上游 Request ID')} ${upstream}`}>⬆ {shorten(upstream)}</span> : null}
+          {downstream ? <span className='text-muted-foreground' title={`${t('下游 Request ID')} ${downstream}`}>⬇ {shorten(downstream)}</span> : null}
         </span>
       )
     }

@@ -83,6 +83,33 @@ pub async fn list_models(State(state): State<ServerState>, Query(query): Query<M
     .await
 }
 
+/// GET /api/agents/gateway-context —— 供桌面远端模式读取默认模型与可用网关 Key（不触发服务端本机客户端扫描）。
+pub async fn gateway_context(State(state): State<ServerState>) -> Response {
+    run_json(move || {
+        let ctx = agents::local_gateway_context(state.port);
+        let keys: Vec<Value> = ctx
+            .keys
+            .into_iter()
+            .map(|key| {
+                json!({
+                    "id": key.id,
+                    "name": key.name,
+                    "key": key.key,
+                    "allowedModels": key.allowed_models,
+                    "allowedProviders": key.allowed_providers,
+                    "allowedAccounts": key.allowed_accounts,
+                    "allowedRoutingGroups": key.allowed_routing_groups,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "defaultModel": ctx.default_model,
+            "keys": keys,
+        }))
+    })
+    .await
+}
+
 pub async fn save_profiles(State(state): State<ServerState>, body: Bytes) -> Response {
     run_json(move || {
         let payload = payload(&body)?;
@@ -546,6 +573,45 @@ pub async fn ingest_client_local_direct(
             "success": true,
             "report": report,
             "stats": device_stats,
+        }))
+    })
+    .await
+    {
+        Ok(Ok(value)) => ok_json(value),
+        Ok(Err(error)) => management_error(400, error),
+        Err(error) => management_error(500, error.to_string()),
+    }
+}
+
+/// PUT /api/agents/local-direct/device-name —— 更新指定远端客户端设备在历史本机直连记录中的别名。
+pub async fn rename_client_local_direct_device(
+    State(state): State<ServerState>,
+    body: Bytes,
+) -> Response {
+    let parsed = match payload(&body) {
+        Ok(value) => value,
+        Err(error) => return management_error(400, error),
+    };
+    let device_id = text(&parsed, "deviceId").to_string();
+    if !valid_device_id(&device_id) {
+        return management_error(400, "缺少有效的 deviceId");
+    }
+    let raw_name = text(&parsed, "deviceName");
+    if raw_name.is_empty() {
+        return management_error(400, "设备名称不能为空");
+    }
+    if raw_name.chars().any(char::is_control) {
+        return management_error(400, "设备名称不能包含控制字符");
+    }
+    let device_name: String = raw_name.chars().take(48).collect();
+    let stats = state.request_stats();
+    match crate::server::core::blocking::run(move || {
+        let updated = stats.rename_local_direct_device(&device_id, &device_name)?;
+        Ok::<Value, String>(json!({
+            "success": true,
+            "deviceId": device_id,
+            "deviceName": device_name,
+            "updated": updated,
         }))
     })
     .await

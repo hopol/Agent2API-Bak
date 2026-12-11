@@ -84,7 +84,7 @@ pub(super) async fn execute_single_target_for_parallel(
     }
 
     let direct = match ctx.proxy_override {
-        Some(proxy) => proxy.is_none(),
+        Some(override_proxy) => override_proxy.is_direct(),
         None => {
             target
                 .account
@@ -149,14 +149,6 @@ pub(super) async fn execute_single_target_for_parallel(
     })?;
     let adapter = adapter_handle.as_ref();
     let provider_id = adapter.provider_id();
-    if target.proxy.is_none() && !direct && !adapter.system_proxy_when_unset() {
-        crate::server::core::plugin_host::account_egress::select(
-            provider_id,
-            target.account_id.as_deref().unwrap_or(""),
-            None,
-            true,
-        );
-    }
 
     // 3. 有状态（会话式）提供商路径
     if adapter.forwards_response() {
@@ -265,18 +257,23 @@ pub(super) async fn execute_single_target_for_parallel(
                         .finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
                     error
                 })?;
-                let requested = model_of(ctx.body);
-                let wire = crate::server::core::providers::catalog::wire_target_for_provider(
-                    &requested,
-                    provider_id,
-                    target.account.as_ref(),
-                );
-                if target
-                    .account
-                    .as_ref()
-                    .and_then(crate::server::core::routing_groups::candidate_model)
-                    .is_none()
-                {
+                if ctx.direct_model.is_none() {
+                    let requested = model_of(ctx.body);
+                    let candidate = target
+                        .account
+                        .as_ref()
+                        .and_then(crate::server::core::routing_groups::candidate_model);
+                    let wire = match candidate {
+                        Some(model) => crate::server::core::providers::catalog::direct_wire_target_for_provider(
+                            model,
+                            provider_id,
+                        ),
+                        None => crate::server::core::providers::catalog::wire_target_for_provider(
+                            &requested,
+                            provider_id,
+                            target.account.as_ref(),
+                        ),
+                    };
                     prepared.wire_model = wire.model;
                     prepared.body.to_mut()["model"] = json!(prepared.wire_model);
                     prepared.wire_reasoning = super::payload::apply_reasoning(
@@ -425,7 +422,8 @@ pub(super) async fn execute_single_target_for_parallel(
             headers: plan.headers,
             payload,
             proxy: target.proxy.clone(),
-            system_proxy_when_unset: ctx.proxy_override.is_none()
+            system_proxy_when_unset: target.proxy.is_none()
+                && !direct
                 && adapter.system_proxy_when_unset(),
         };
         budget.model = wire_model.clone();
@@ -479,6 +477,9 @@ pub(super) async fn execute_single_target_for_parallel(
                 {
                     refreshed = true;
                     let account_id = target.account_id.clone().unwrap_or_default();
+                    let refresh_before = crate::server::core::blocking::in_place(|| {
+                        service.store.credential_stamp(&account_id)
+                    });
                     let refresh = adapter.refresh_access_token(&service.store, &account_id);
                     let refresh_result = tokio::select! {
                         biased;
@@ -486,6 +487,12 @@ pub(super) async fn execute_single_target_for_parallel(
                         result = refresh => result,
                     };
                     if refresh_result.is_ok() {
+                        crate::server::core::blocking::in_place(|| {
+                            crate::server::core::credential_maintenance::note_refresh_success(
+                                &service.store,
+                                &account_id,
+                            );
+                        });
                         if let Ok(fresh) =
                             rotate::session_for(service, provider_id, target.account_id.as_deref())
                                 .await
@@ -495,6 +502,15 @@ pub(super) async fn execute_single_target_for_parallel(
                             session = fresh;
                             continue;
                         }
+                    } else if let Err(refresh_error) = &refresh_result {
+                        crate::server::core::blocking::in_place(|| {
+                            crate::server::core::credential_maintenance::note_refresh_failure(
+                                &service.store,
+                                &account_id,
+                                refresh_before,
+                                refresh_error,
+                            );
+                        });
                     }
                 }
                 if matches!(failure.class, UpstreamErrorClass::TokenExpired { .. })

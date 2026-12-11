@@ -883,6 +883,8 @@ fn request_log_disabled_skips_detail_rows_but_keeps_daily_limiter_and_key_usage(
         upstream_model: "wire-model".into(),
         upstream_reasoning: String::new(),
         upstream_protocol: "chat_completions".into(),
+        downstream_request_id: String::new(),
+        upstream_request_id: String::new(),
         attempts: 1,
         first_response_ms: Some(12),
         phase: "streaming".into(),
@@ -939,4 +941,224 @@ fn request_log_disabled_skips_detail_rows_but_keeps_daily_limiter_and_key_usage(
         .expect("应当能查询限流与 Key 用量事件");
     assert_eq!(limiter_count, 1);
     assert_eq!(key_usage_count, 1);
+}
+
+#[test]
+fn interrupted_running_request_preserves_and_clamps_request_ids() {
+    use super::RunningProgress;
+
+    let (_dir, stats) = temp_stats();
+    let now = super::now_ms();
+    stats.record_started(
+        "req-408",
+        now,
+        "gpt-5",
+        "gpt-5",
+        "",
+        "chat_completions",
+        &source("cursor", "key:a"),
+        false,
+    );
+    let oversized_down = format!("x-request-id: {}", "d".repeat(400));
+    let progress = RunningProgress {
+        provider: "workbuddy".into(),
+        account_id: "acc-1".into(),
+        account_name: "acc-1".into(),
+        upstream_model: "gpt-5".into(),
+        upstream_reasoning: String::new(),
+        upstream_protocol: "chat_completions".into(),
+        downstream_request_id: oversized_down,
+        upstream_request_id: "x-request-id: up-408\r\n".into(),
+        attempts: 1,
+        first_response_ms: None,
+        phase: "waiting".into(),
+        phase_started_at: Some(now),
+        attempt_details: Vec::new(),
+        route: None,
+        sensitive_hits: Vec::new(),
+        privacy_hits: Vec::new(),
+    };
+    stats.finalize_interrupted("req-408", "客户端断开", &progress, now + 50);
+
+    let page = stats.query_requests(&RequestQuery::default());
+    let row = &page["entries"][0];
+    assert_eq!(row["status"], 408);
+    assert_eq!(row["upstreamRequestId"], "x-request-id: up-408");
+    let stored_down = row["downstreamRequestId"].as_str().unwrap_or("");
+    assert_eq!(
+        stored_down.chars().count(),
+        crate::server::core::upstream::usage::MAX_REQUEST_ID_CHARS
+    );
+    assert!(stored_down.starts_with("x-request-id: "));
+}
+
+#[test]
+fn usage_summary_populates_heatmap_cost_range_buckets_and_multiyear_aggregates() {
+    let (_dir, db, stats) = temp_stats_with_db();
+    let now = crate::server::logging::now_ms();
+    let today_date = super::clock::day_of(now);
+    let today_key = super::clock::date_key(today_date);
+
+    let mut r1 = entry("hm-1", now);
+    r1.total_tokens = 1200;
+    stats.record(r1);
+
+    let mut r2 = entry("hm-2", now + 100);
+    r2.total_tokens = 800;
+    stats.record(r2);
+
+    // 写入费用与一条跨年的历史日报行（验证按周/按月可突破近 1 年限制）
+    db.with_mut(|conn| {
+        conn.execute("UPDATE requests SET cost_usd = 0.25 WHERE id = 'hm-1'", [])?;
+        conn.execute("UPDATE requests SET cost_usd = 0.15 WHERE id = 'hm-2'", [])?;
+        conn.execute(
+            "UPDATE request_daily SET cost_usd = 0.40 WHERE date = ?1",
+            rusqlite::params![today_key],
+        )?;
+        conn.execute(
+            "INSERT INTO request_daily (date, requests, successful, tokens, cost_usd)
+             VALUES ('2024-03-15', 5, 5, 5000, 1.25)",
+            [],
+        )
+    })
+    .expect("数据库可用")
+    .expect("应能写入测试费用与历史日报");
+
+    // today 档：返回 371 槽精细分桶 heatmapRange，且 heatmap 当日项含 costUsd
+    let today_summary = stats.usage_summary("today", None, None, None, None);
+    let hm_range = &today_summary["heatmapRange"];
+    assert_eq!(hm_range["slots"], 371);
+    let buckets = hm_range["buckets"].as_array().expect("应返回稀疏分桶列表");
+    assert!(!buckets.is_empty());
+    let bucket_reqs: i64 = buckets.iter().map(|b| b["requests"].as_i64().unwrap_or(0)).sum();
+    let bucket_tokens: i64 = buckets.iter().map(|b| b["tokens"].as_i64().unwrap_or(0)).sum();
+    let bucket_cost: f64 = buckets.iter().map(|b| b["costUsd"].as_f64().unwrap_or(0.0)).sum();
+    assert_eq!(bucket_reqs, 2);
+    assert_eq!(bucket_tokens, 2000);
+    assert!((bucket_cost - 0.40).abs() < 1e-6);
+
+    let today_hm_day = today_summary["heatmap"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["date"] == today_key)
+        .expect("近一年按天热力图应包含今天");
+    assert!((today_hm_day["costUsd"].as_f64().unwrap_or(0.0) - 0.40).abs() < 1e-6);
+
+    // 跨年周/月聚合包含 2024 年历史行与当年行
+    let weeks = today_summary["heatmapWeeks"].as_array().expect("应返回 heatmapWeeks");
+    let months = today_summary["heatmapMonths"].as_array().expect("应返回 heatmapMonths");
+    let past_week = weeks
+        .iter()
+        .find(|w| w["year"] == 2024)
+        .expect("heatmapWeeks 应包含 2024 历史行");
+    assert_eq!(past_week["requests"], 5);
+    assert_eq!(past_week["tokens"], 5000);
+    assert!((past_week["costUsd"].as_f64().unwrap_or(0.0) - 1.25).abs() < 1e-6);
+
+    let past_month = months
+        .iter()
+        .find(|m| m["year"] == 2024 && m["month"] == 3)
+        .expect("heatmapMonths 应包含 2024 年 3 月");
+    assert_eq!(past_month["requests"], 5);
+    assert_eq!(past_month["tokens"], 5000);
+    assert!((past_month["costUsd"].as_f64().unwrap_or(0.0) - 1.25).abs() < 1e-6);
+
+    // all 档（跨度 >= 365 天）不再查明细分桶，但保留跨年周/月聚合
+    let all_summary = stats.usage_summary("all", None, None, None, None);
+    assert!(all_summary.get("heatmapRange").is_none());
+    assert!(all_summary["heatmapMonths"].as_array().unwrap().len() >= 2);
+}
+
+#[test]
+fn local_direct_requests_expose_and_rename_device_name() {
+    use super::record::ORIGIN_LOCAL_DIRECT;
+    use super::{LocalDirectIngestItem, LocalDirectRef};
+
+    let (_dir, stats) = temp_stats();
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let make_item = |req_id: &str, source_key: &str, device_id: &str, device_name: &str, offset_ms: i64| {
+        let mut entry = NewRequestEntry::new("claude-sonnet-4", 200);
+        entry.id = req_id.to_string();
+        entry.ts = Some(now + offset_ms);
+        entry.provider = Some("antigravity".to_string());
+        entry.account_id = "local-direct:antigravity:desktop".to_string();
+        entry.account_name = "桌面版".to_string();
+        entry.origin = ORIGIN_LOCAL_DIRECT.to_string();
+        entry.source = source("antigravity", "local_direct");
+        entry.prompt_tokens = 100;
+        entry.completion_tokens = 50;
+        entry.total_tokens = 150;
+        LocalDirectIngestItem {
+            entry,
+            reference: LocalDirectRef {
+                request_id: req_id.to_string(),
+                agent_id: "antigravity".to_string(),
+                root_kind: "desktop".to_string(),
+                source_key: source_key.to_string(),
+                conversation_id: format!("conv-{req_id}"),
+                conversation_title: "测试会话".to_string(),
+                workspace_uri: String::new(),
+                db_path: String::new(),
+                transcript_path: String::new(),
+                step_index: 1,
+                response_id: String::new(),
+                ts: now + offset_ms,
+                created_at: now + offset_ms,
+                device_id: device_id.to_string(),
+                device_name: device_name.to_string(),
+            },
+        }
+    };
+
+    let report = stats
+        .ingest_local_direct(
+            vec![
+                make_item("ld-home-1", "src-home-1", "pc-home-111", "HOMEPC", 10),
+                make_item("ld-work-1", "src-work-1", "pc-work-222", "WORKPC", 20),
+                make_item("ld-srv-1", "src-srv-1", "", "", 30),
+            ],
+            &[],
+        )
+        .expect("应成功写入本机直连测试记录");
+    assert_eq!(report.inserted, 3);
+
+    let list_page = stats.query_requests(&RequestQuery {
+        list_only: true,
+        limit: Some(10),
+        ..Default::default()
+    });
+    let rows = list_page["entries"].as_array().expect("entries 应为数组");
+    let by_id = |id: &str| rows.iter().find(|r| r["id"] == id).expect("应能找到对应行");
+    assert_eq!(by_id("ld-home-1")["deviceId"], "pc-home-111");
+    assert_eq!(by_id("ld-home-1")["deviceName"], "HOMEPC");
+    assert_eq!(by_id("ld-work-1")["deviceId"], "pc-work-222");
+    assert_eq!(by_id("ld-work-1")["deviceName"], "WORKPC");
+    assert!(by_id("ld-srv-1").get("deviceId").is_none());
+    assert!(by_id("ld-srv-1").get("deviceName").is_none());
+
+    let updated = stats
+        .rename_local_direct_device("pc-home-111", "家里电脑")
+        .expect("改名应成功");
+    assert_eq!(updated, 1);
+
+    let after_page = stats.query_requests(&RequestQuery {
+        list_only: true,
+        limit: Some(10),
+        ..Default::default()
+    });
+    let after_rows = after_page["entries"].as_array().expect("entries 应为数组");
+    let home_row = after_rows.iter().find(|r| r["id"] == "ld-home-1").unwrap();
+    let work_row = after_rows.iter().find(|r| r["id"] == "ld-work-1").unwrap();
+    assert_eq!(home_row["deviceName"], "家里电脑");
+    assert_eq!(work_row["deviceName"], "WORKPC");
+
+    let detail = stats
+        .request_detail(None, Some("ld-home-1"), None)
+        .expect("应能查到详情");
+    assert_eq!(detail["deviceId"], "pc-home-111");
+    assert_eq!(detail["deviceName"], "家里电脑");
+    assert_eq!(detail["localDirect"]["deviceId"], "pc-home-111");
+    assert_eq!(detail["localDirect"]["deviceName"], "家里电脑");
 }

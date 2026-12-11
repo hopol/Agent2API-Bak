@@ -49,6 +49,7 @@ mod account_admission;
 pub mod aggregate;
 pub mod cancellation;
 pub mod connections;
+pub mod rate_limiter;
 pub mod continuation;
 mod image_tasks;
 mod images;
@@ -105,7 +106,8 @@ use crate::server::errors::GatewayError;
 use crate::server::logging;
 
 use self::connections::{ConnectionGuard, Connections};
-use self::sse::{FramePolicy, ReasoningCoalescer};
+use self::rate_limiter::AccountRateLimiter;
+use self::sse::{FramePolicy, ReasoningCoalescer, REASONING_COALESCE_MAX_WAIT};
 
 #[cfg(test)]
 mod capture_tests;
@@ -197,6 +199,8 @@ pub struct UpstreamService {
     in_flight: Arc<Mutex<HashMap<String, Arc<InFlight>>>>,
     /// 账号级活跃连接计数（账号页「连接数」列的数据源，见 `connections.rs`）
     connections: Connections,
+    /// 账号级每分钟请求速率限制器（纯内存 60 秒滑动窗口，见 `rate_limiter.rs`）
+    rate_limiter: AccountRateLimiter,
     /// 账号路由的运行期状态（轮转游标 / 粘性 / 退避 / 垫底 / 熔断，
     /// 见 `route_state.rs`）。转发选路读它的快照、请求收尾写它。
     /// 字段刻意保持**私有**：子孙模块（rotate / provider_loop）本就看得到，
@@ -204,6 +208,34 @@ pub struct UpstreamService {
     /// 路径改写。Arc 是给 `#[derive(Clone)]` 的：克隆服务句柄（入请求上下文）
     /// 时状态必须仍是同一份 —— 游标与粘性表分叉就失去意义了。
     route: std::sync::Arc<route_state::RouteState>,
+}
+
+/// 单次请求的出网代理临时覆盖（目前仅模型测试 `api::model_test` 使用）。
+#[derive(Clone, Debug)]
+pub enum ProxyOverride {
+    /// 强制走当前操作系统系统代理（忽略账号自身绑定）。
+    SystemProxy,
+    /// 强制直连（绕过系统代理，忽略账号自身绑定）。
+    Direct,
+    /// 强制走指定代理节点。
+    Proxy(ResolvedProxy),
+}
+
+impl ProxyOverride {
+    pub fn resolved(&self) -> Option<&ResolvedProxy> {
+        match self {
+            Self::Proxy(proxy) => Some(proxy),
+            Self::SystemProxy | Self::Direct => None,
+        }
+    }
+
+    pub fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct)
+    }
+
+    pub fn is_system_proxy(&self) -> bool {
+        matches!(self, Self::SystemProxy)
+    }
 }
 
 /// 一次转发的入参
@@ -271,9 +303,10 @@ pub struct ForwardRequest {
     /// 单次请求的出网代理临时覆盖（目前仅模型测试 `api::model_test` 使用）。
     ///
     /// - `None`（生产链路恒为此值）：跟随选中账号自身绑定的代理配置；
-    /// - `Some(None)`：本次强制直连（忽略账号绑定的代理，且不回退系统代理）；
-    /// - `Some(Some(proxy))`：本次强制走指定代理节点。
-    pub proxy_override: Option<Option<ResolvedProxy>>,
+    /// - `Some(ProxyOverride::SystemProxy)`：本次强制走系统代理；
+    /// - `Some(ProxyOverride::Direct)`：本次强制直连（绕过系统代理）；
+    /// - `Some(ProxyOverride::Proxy(proxy))`：本次强制走指定代理节点。
+    pub proxy_override: Option<ProxyOverride>,
 }
 
 pub(crate) fn plugin_session_id(headers: &HeaderMap, body: &Value) -> String {
@@ -334,8 +367,15 @@ impl UpstreamService {
             auth,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             connections: Connections::new(),
+            rate_limiter: AccountRateLimiter::new(),
             route: std::sync::Arc::new(route_state::RouteState::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_rate_limiter(mut self, rate_limiter: AccountRateLimiter) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
     }
 
     /// 路由运行期状态的**只读快照**（`api::routing` 的队列端点用）。
@@ -393,6 +433,11 @@ impl UpstreamService {
     /// 读到的都是同一张表。
     pub fn connections(&self) -> Connections {
         self.connections.clone()
+    }
+
+    /// 账号级内存滑动窗口请求速率限制器句柄（供选路、队列展示与准入排队共用）。
+    pub fn rate_limiter(&self) -> AccountRateLimiter {
+        self.rate_limiter.clone()
     }
 
     /// 转发一次对话请求。
@@ -801,6 +846,9 @@ pub struct ForwardStream {
     /// 收尾，描述口径也一致。
     inner: Option<futures::stream::BoxStream<'static, Result<Bytes, std::io::Error>>>,
     coalescer: ReasoningCoalescer,
+    /// 思考帧定时冲刷器：绑定到 `ReasoningCoalescer::pending_reasoning_batch()` 批次号，
+    /// 仅在新一批思考进入空缓冲时武装，避免不足字符阈值时长时间停顿。
+    reasoning_flush_timer: Option<(u64, std::pin::Pin<Box<tokio::time::Sleep>>)>,
     /// 上游已结束（不再 poll 上游，只把 pending 吐完）
     upstream_done: bool,
     /// 缓存的待下发帧（一个上游 chunk 可能产出多帧）
@@ -889,6 +937,7 @@ impl ForwardStream {
             inner: Some(inner),
             coalescer: ReasoningCoalescer::with_telemetry(telemetry.clone())
                 .with_policy(policy),
+            reasoning_flush_timer: None,
             upstream_done: false,
             pending: std::collections::VecDeque::new(),
             _slot: slot,
@@ -903,6 +952,28 @@ impl ForwardStream {
     fn finish_upstream_timing(&mut self) {
         if let Some(timing) = self.upstream_timing.take() {
             self.telemetry.commit_upstream_stream_timing(timing.finish());
+        }
+    }
+
+    /// 同步思考帧定时冲刷器：缓冲清空时撤销；进入新批次时按最大等待时长武装；
+    /// 同一批次继续追加字符时不重置，保证最迟经过 `REASONING_COALESCE_MAX_WAIT` 必下发。
+    fn sync_reasoning_timer(&mut self) {
+        match self.coalescer.pending_reasoning_batch() {
+            None => {
+                self.reasoning_flush_timer = None;
+            }
+            Some(batch_id) => {
+                let already_armed = matches!(
+                    self.reasoning_flush_timer,
+                    Some((armed_id, _)) if armed_id == batch_id
+                );
+                if !already_armed {
+                    self.reasoning_flush_timer = Some((
+                        batch_id,
+                        Box::pin(tokio::time::sleep(REASONING_COALESCE_MAX_WAIT)),
+                    ));
+                }
+            }
         }
     }
 }
@@ -933,10 +1004,21 @@ impl Stream for ForwardStream {
                 None => std::task::Poll::Ready(None),
             };
             match next {
-                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Pending => {
+                    if let Some((_, timer)) = self.reasoning_flush_timer.as_mut() {
+                        if std::future::Future::poll(timer.as_mut(), context).is_ready() {
+                            self.reasoning_flush_timer = None;
+                            if let Some(frame) = self.coalescer.flush_reasoning() {
+                                return std::task::Poll::Ready(Some(Ok(frame)));
+                            }
+                        }
+                    }
+                    return std::task::Poll::Pending;
+                }
                 std::task::Poll::Ready(None) => {
                     // 先释放真实来源并收口合并前计时，再排收尾帧；外层记账槽仍保留到响应流结束。
                     drop(self.inner.take());
+                    self.reasoning_flush_timer = None;
                     self.upstream_done = true;
                     self.finish_upstream_timing();
                     for frame in self.coalescer.finish() {
@@ -956,12 +1038,14 @@ impl Stream for ForwardStream {
                     for frame in self.coalescer.push(&bytes[..]) {
                         self.pending.push_back(frame);
                     }
+                    self.sync_reasoning_timer();
                     // 单行超过上限（见 `protocol::MAX_LINE_BYTES`）：合并器已丢弃滞留的
                     // 半行，这条流不可能再完整。就地断流：丢掉上游（不再读它），换成
                     // 一条只吐一个错误的流，下一轮就走下面传输中断那条收尾路径（已累积
                     // 的思考 → 错误帧 → [DONE]）；同一行走非流式聚合器时的 502 同一结论。
                     if self.coalescer.overflowed() {
                         drop(self.inner.take());
+                        self.reasoning_flush_timer = None;
                         let failure: futures::stream::BoxStream<
                             'static,
                             Result<Bytes, std::io::Error>,
@@ -976,6 +1060,7 @@ impl Stream for ForwardStream {
                     // 不 panic。先把已累积的 reasoning 冲刷出去，再补上
                     // 「错误帧 + [DONE]」收尾（与 Node 一致）。
                     drop(self.inner.take());
+                    self.reasoning_flush_timer = None;
                     self.upstream_done = true;
                     self.finish_upstream_timing();
                     for frame in self.coalescer.finish() {
@@ -1188,7 +1273,10 @@ mod tests {
         );
         let output = drain(stream).await;
         let _ = producer.await;
-        assert!(output.contains("think1 think2"), "合并输出应包含完整思考");
+        assert!(
+            output.contains("think1 ") && output.contains("think2"),
+            "输出应包含完整思考内容: {output}"
+        );
 
         let snap = telemetry.snapshot();
         assert_eq!(snap.upstream_timing_rounds, 1);
@@ -1200,5 +1288,36 @@ mod tests {
             "合并前思考跨度应保留真实间隔: {}ms",
             last.saturating_sub(first)
         );
+    }
+
+    #[tokio::test]
+    async fn forward_stream_flushes_buffered_reasoning_after_max_wait() {
+        use futures::StreamExt;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+        let _ = tx.send(Ok(Bytes::from_static(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"短思考\"}}]}\n\n".as_bytes(),
+        )));
+        let upstream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let mut stream = ForwardStream::from_translated(
+            Box::pin(upstream),
+            None,
+            ConnectionGuard::new(Connections::new()),
+            Arc::new(usage::RequestTelemetry::new()),
+            FramePolicy::default(),
+        );
+        // 即使上游保持打开且未凑满字符阈值，超过最大等待时间后也应立刻下发
+        let first = tokio::time::timeout(
+            std::time::Duration::from_millis(600),
+            stream.next(),
+        )
+        .await
+        .expect("定时冲刷应在等待窗口内触发")
+        .expect("流不应提前结束")
+        .expect("不应产生错误");
+        let text = String::from_utf8_lossy(&first);
+        assert!(text.contains("短思考"), "定时冲刷应下发已攒的思考文本: {text}");
+        drop(tx);
     }
 }

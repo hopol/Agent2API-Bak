@@ -67,8 +67,8 @@ import { upstreamCooldownOf, upstreamSuspendedReasonOf } from '../../../ui-share
 import { LimiterStatus } from './accounts-limiter-status'
 import { limiterHit } from './accounts-limiter-model'
 import {
-  PROXY_CUSTOM_CURRENT, PROXY_CUSTOM_EDIT, applyProxyPick,
-  connectionsOf, getStore, subscribe, subscribeProxyPool, groupSortRules, maskName, openBatchDialog, openGroupDialog, openSettingsDialog,
+  PROXY_DIRECT_VALUE, PROXY_CUSTOM_CURRENT, PROXY_CUSTOM_EDIT, applyProxyPick,
+  connectionsOf, getStore, subscribe, subscribeProxyPool, groupSortRules, maskName, openGroupDialog, openSettingsDialog,
   poolError, proxyPoolSnapshot, queryGroupUsage, queryUsageOnce, setAccountEnabled, setGroupEnabled,
   tokenUsageOf, toggleGroupCollapsed, toggleNamesHidden, usageEntryOf, usageFailureOf, usageFailureStatusOf, usageUpdatedAtOf,
 } from './accounts-data'
@@ -137,17 +137,11 @@ export function OrderCell({ account, rank, sortActive }: {
 /* ─── 分组带 ────────────────────────────────── */
 
 /**
- * 分组带的 ⋯ 菜单：整组启用 / 禁用、批量操作本组、折叠本组。
+ * 分组带的 ⋯ 菜单：整组启用 / 禁用、预热本组、导出本组账号、折叠本组。
  *
- * 「整组启用 / 禁用」直接落批量端点（一次改一组，与单行开关同一口径）；
- * 「批量操作本组」打开既有那一个批量弹窗（改代理、设置并发上限这类要挑参数的
- * 动作用它）—— 挑参数的动作个个都要在弹窗里给一档，但**入口只留这一个**，
- * 不为每件参数化动作在菜单里再各开一项；折叠那一项与整条组头共用同一个状态 ——
- * **它是个开关**，所以文案必须跟着当前状态变：已经收起的那一组，这一项写
- * 「展开这一组」才是它真做的事。
- *
- * 这一项**不带省略号**（别照「开弹窗就加 …」的惯例补回来）：同菜单其余项都不带，
- * 而它后面还空着半截宽度，尾巴上那一个 … 只会被读成「文字被截断了」。
+ * 参数化的本组批量操作（修改代理、并发上限、速率、查询设置、限制器、刷新 Token、删除）
+ * 已合并入左侧齿轮按钮的「分组设置」弹窗，此处仅保留一键/单一动作。
+ * 折叠那一项与整条组头共用同一个状态 —— 已经收起的那一组显示「展开这一组」。
  */
 function GroupMenu({ group, ids, collapsed }: { group: AccountGroup; ids: string[]; collapsed: boolean }) {
   const [open, setOpen] = React.useState(false)
@@ -175,11 +169,6 @@ function GroupMenu({ group, ids, collapsed }: { group: AccountGroup; ids: string
               openManualWarmupDialog(t('预热 {name} 本组', { name: t(group.label) }), enabledIds)
             }}>
             {t('预热本组')}
-          </Button>
-          <Button variant='ghost' size='sm' className={itemClass}
-            title={t('打开批量操作弹窗，并预选这一组的账号（改代理等动作在弹窗里挑参数）')}
-            onClick={() => { setOpen(false); openBatchDialog(ids, 'proxy') }}>
-            {t('批量操作本组')}
           </Button>
           <Button variant='ghost' size='sm' className={itemClass}
             title={t('导出本组全部账号，每个账号一个 JSON 文件（含被筛选隐藏的）')}
@@ -353,7 +342,7 @@ export function GroupBandRow({ group, collapsed, colSpan, pageCount, loadingCoun
               <path d='M12 5v14M5 12h14' />
             </svg>
           </Button>
-          <Button size='default' variant='ghost' type='button' className='grp-iconbtn' title={t('分组设置')}
+          <Button size='default' variant='ghost' type='button' className='grp-iconbtn' title={t('分组设置（消耗顺序与批量操作）')}
             aria-label={t('分组设置')}
             onClick={() => openGroupDialog(group.provider)}
             dangerouslySetInnerHTML={{ __html: iconHtml('settings', 14) }} />
@@ -499,6 +488,13 @@ export function LimitsCell({ account, onClear }: {
  * 时刻，但上游随时可能作废）。判据是能力表的 `longLived` 位，不是「字段为空」。
  */
 export function ExpiryCell({ account }: { account: AccountRecord }) {
+  if (account.needsRelogin) {
+    return (
+      <Badge variant='destructive' shape='tag' title={accountReloginText(account)}>
+        {t('已失效')}
+      </Badge>
+    )
+  }
   const features = providerFeatures(providerOf(account))
   const expiresAt = features.edition ? expiryMillis(account.expiresAt) : tokenExpiryOf(account)
   const rows = credentialExpiryRowsOf(account, expiresAt)
@@ -1549,13 +1545,18 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
   const pool = proxyPoolSnapshot()
   const poolItems = Array.isArray(pool) ? pool : []
 
-  // 当前值映射回下拉的值域：池条目用 `pool:<id>`、其余（Clash 直引 / custom /
-  // 轮询 / 坏形状）落到补位项 —— 绝不能回落成「直连」：那会把「配置坏了」显示成「没配」
+  // 当前值映射回下拉的值域：未设 / system → ''（系统代理）；direct → 显式直连；
+  // 池条目用 `pool:<id>`、其余（Clash 直引 / custom / 轮询 / 坏形状）落到补位项 ——
+  // 绝不能回落成默认项：那会把「配置坏了」显示成「系统代理」
   let current = ''
-  if (source === 'pool' && proxy?.config?.proxyId) current = `${POOL_VALUE_PREFIX}${proxy.config.proxyId}`
-  else if (proxy) current = PROXY_CUSTOM_CURRENT
+  if (source === 'direct') current = PROXY_DIRECT_VALUE
+  else if (source === 'pool' && proxy?.config?.proxyId) current = `${POOL_VALUE_PREFIX}${proxy.config.proxyId}`
+  else if (proxy && source !== 'system') current = PROXY_CUSTOM_CURRENT
 
-  const items: Array<{ value: string; label: string; disabled?: boolean }> = [{ value: '', label: t('直连') }]
+  const items: Array<{ value: string; label: string; disabled?: boolean }> = [
+    { value: '', label: t('系统代理') },
+    { value: PROXY_DIRECT_VALUE, label: t('直连') },
+  ]
   for (const item of poolItems) {
     // 文案是「名字（协议 主机:端口）」—— 名字是用户在「网络代理」页起的，
     // 地址是后端解析出来的实时值（见 poolItemLabel）。同一格里多条目同名时
@@ -1604,7 +1605,7 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
         : source === 'custom'
           ? t('当前：{label}（未经过代理池 —— 可在「网络代理」页添加相同地址后来这里改选）', { label })
           : t('当前：{label}；选项来自「网络代理」页；「自定义代理…」打开完整设置', {
-          label: proxy ? label : t('直连'),
+          label: source === 'direct' ? t('直连') : (proxy && source !== 'system' ? label : t('系统代理')),
         })
   const selected = items.find(item => item.value === current)
 
@@ -1615,7 +1616,7 @@ export function ProxyCell({ account }: { account: AccountRecord }) {
           所以把描边色直接写在工具类上（见最终报告里变死的 CSS） */}
       <SelectTrigger className={cn('w-full', broken && 'border-destructive-bd')}
         title={title} aria-label={t('出网代理')}>
-        <SelectValue>{selected?.label || t('直连')}</SelectValue>
+        <SelectValue>{selected?.label || t('系统代理')}</SelectValue>
       </SelectTrigger>
       <SelectContent>
         {items.map(item => (
@@ -1771,6 +1772,7 @@ export function MoreMenu({ account, atFront }: { account: AccountRecord; atFront
   const enabled = isEnabled(account)
   const sortActive = activeGroupSortRules(providerOf(account), groupSortRules(providerOf(account))).length > 0
   const maxConcurrent = Number(account.maxConcurrent) || 0
+  const maxRpm = Number(account.maxRpm) || 0
   const itemClass = 'w-full justify-start px-2 font-normal'
   const dangerClass = `${itemClass} text-destructive hover:text-destructive`
 
@@ -1801,6 +1803,11 @@ export function MoreMenu({ account, atFront }: { account: AccountRecord; atFront
             title={t('在账号设置的「基本」分组里设置该账号同时最多处理的请求数')}
             onClick={() => { setOpen(false); openSettingsDialog(account.id) }}>
             {t('并发上限：{value}', { value: maxConcurrent > 0 ? maxConcurrent : t('不限') })}
+          </Button>
+          <Button variant='ghost' size='sm' className={itemClass}
+            title={t('在账号设置的「基本」分组里设置该账号每分钟最大请求数（RPM）与排队等待时长')}
+            onClick={() => { setOpen(false); openSettingsDialog(account.id) }}>
+            {t('请求速率：{value}', { value: maxRpm > 0 ? t('{n} 次/分', { n: maxRpm }) : t('不限') })}
           </Button>
           <Button variant='ghost' size='sm' className={itemClass} disabled={!enabled}
             title={enabled ? t('发送一次极简对话以启动该账号的重置倒计时') : t('已禁用的账号无法预热')}

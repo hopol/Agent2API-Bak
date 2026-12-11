@@ -135,6 +135,7 @@ pub(crate) async fn forward(
     client_protocol: DecisionProtocol,
     route_model: Option<&str>,
     proxy: Option<ResolvedProxy>,
+    system_proxy_when_unset: bool,
     telemetry: &Arc<RequestTelemetry>,
 ) -> Result<ForwardOutcome, GatewayError> {
     let provider = custom_providers::get(provider_id).ok_or_else(|| {
@@ -200,9 +201,10 @@ pub(crate) async fn forward(
         custom_providers::wire_model_for(provider_id, &requested).0
     };
 
-    let (outbound, translation_ctx) =
+    let (mut outbound, translation_ctx) =
         decision_proto::translate_request(body, client_protocol, upstream_protocol, &wire_model)
             .map_err(GatewayError::bad_request)?;
+    quirks.apply_extra_body(&mut outbound);
 
     let api_key = credential.api_key.trim();
     let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
@@ -252,16 +254,17 @@ pub(crate) async fn forward(
             } else {
                 &wire_model
             },
-            describe_proxy(proxy.as_ref()),
+            describe_proxy(proxy.as_ref(), system_proxy_when_unset),
         ),
     );
 
+    let system_proxy = proxy.is_none() && system_proxy_when_unset;
     let transport = TransportRequest {
         url,
         headers,
         payload,
         proxy,
-        system_proxy_when_unset: false,
+        system_proxy_when_unset: system_proxy,
     };
     let send = send_chat_request(&transport);
     let response = if let Some(cancel) = telemetry.cancel_token() {

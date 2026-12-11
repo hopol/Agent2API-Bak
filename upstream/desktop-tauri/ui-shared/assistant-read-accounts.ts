@@ -44,7 +44,7 @@ function limiterGroup(value: Record<string, unknown>, state: Record<string, unkn
 }
 
 function proxySummary(value: unknown, t: Translate) {
-  if (!value) return { source: 'direct' }
+  if (!value) return { source: 'system', label: t('系统代理') }
   const proxy = object(value)
   const config = object(proxy.config)
   return {
@@ -152,7 +152,7 @@ export function accountReadTools(api: AssistantReadApi, t: Translate): Assistant
             currentAccount: snapshot.currentAccountId === id,
             connections: number(counts[id]) ?? 0,
             proxy: proxySummary(account.proxy, t),
-            usageQuery: fields(account.usageQuery, ['enabled', 'interval', 'retries']),
+            usageQuery: fields(account.usageQuery, ['enabled', 'interval', 'retries', 'timeoutSeconds', 'scheduleMode']),
             lowBalance: fields(account.lowBalance, ['mode', 'threshold']),
           }
           payload.balance = usageRow ? {

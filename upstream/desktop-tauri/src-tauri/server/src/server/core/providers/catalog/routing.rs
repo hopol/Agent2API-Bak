@@ -78,10 +78,25 @@ pub fn providers_for_model(model: &str) -> Vec<String> {
             (provider, manifest)
         })
         .collect();
+    let custom_list = custom_providers::shared_list();
+    providers_for_model_with(&rules, &manifests, &custom_list, model)
+}
+
+/// 复用已构建好的内置清单与自定义提供商快照执行同口径查询，避免在批量循环中重复构建所有提供商清单。
+pub(super) fn providers_for_model_with(
+    rules: &model_rules::ModelRules,
+    manifests: &[(String, Vec<Value>)],
+    custom_list: &[Value],
+    model: &str,
+) -> Vec<String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Vec::new();
+    }
     let exact = manifests.iter().any(|(_, items)| {
         items.iter().any(|item| model_id(item).eq_ignore_ascii_case(model))
     });
-    let mut result: Vec<_> = manifests.into_iter().filter(|(provider, items)| {
+    let mut result: Vec<_> = manifests.iter().filter(|(provider, items)| {
         let declared = if exact {
             items.iter().any(|item| model_id(item).eq_ignore_ascii_case(model))
         } else {
@@ -93,8 +108,8 @@ pub fn providers_for_model(model: &str) -> Vec<String> {
                 && entry_id_in_manifest(items, &mapping.target).is_some()
         });
         declared || mapped
-    }).map(|(provider, _)| provider).collect();
-    result.extend(custom_providers::list().into_iter().filter_map(|provider| {
+    }).map(|(provider, _)| provider.clone()).collect();
+    result.extend(custom_list.iter().filter_map(|provider| {
         let models = provider.get("models")?.as_array()?;
         let declared = models.iter().any(|entry| model_id(entry).eq_ignore_ascii_case(model));
         let mapped = provider
@@ -154,6 +169,26 @@ pub fn wire_target_for_provider(model: &str, provider_id: &str, _account: Option
         builtin_target(&model_rules::shared(), provider_id, &manifest_for_provider(provider_id), requested)
     };
     resolved.unwrap_or_else(|| WireTarget { model: requested.to_string(), reasoning: None })
+}
+
+/// 路由分组已选定上游目标模型时的直接解析（不经别名重定向）：
+/// 保留模型清单中的精确大小写，并继承该默认模型在模型管理中绑定的思考等级。
+pub fn direct_wire_target_for_provider(model: &str, provider_id: &str) -> WireTarget {
+    let requested = model.trim();
+    if requested.is_empty() || custom_providers::is_custom_provider_id(provider_id) {
+        return WireTarget { model: requested.to_string(), reasoning: None };
+    }
+    let rules = model_rules::shared();
+    let manifest = manifest_for_provider(provider_id);
+    let id = manifest
+        .iter()
+        .find(|entry| model_id(entry).eq_ignore_ascii_case(requested))
+        .map(model_id)
+        .unwrap_or_else(|| requested.to_string());
+    let reasoning = rules
+        .binding(provider_id, &id, &id)
+        .and_then(|mapping| mapping.reasoning.clone());
+    WireTarget { model: id, reasoning }
 }
 
 /// 某一家实际会收到的上游模型真名（内置 / 插件与自定义提供商统一口径，供提示词规则与命中测试使用）。

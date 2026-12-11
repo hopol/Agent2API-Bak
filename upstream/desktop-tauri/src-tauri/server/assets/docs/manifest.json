@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "revision": "dc0ffb473986b236",
-  "updatedAt": "2026-12-04T12:34:03.485Z",
+  "revision": "d40ce5a4351aad29",
+  "updatedAt": "2026-12-10T14:42:06.625Z",
   "defaultLocale": "en",
   "legacyPluginTabMap": {
     "overview": "plugin-overview",
@@ -12,14 +12,14 @@
   },
   "locales": {
     "zh-CN": {
-      "revision": "0a81ae730414f0ea",
-      "bytes": 108776,
-      "updatedAt": "2026-12-04T12:34:03.485Z"
+      "revision": "59a3206930ecb576",
+      "bytes": 114049,
+      "updatedAt": "2026-12-10T14:42:06.625Z"
     },
     "en": {
-      "revision": "ade4bf4504ad1d65",
-      "bytes": 99978,
-      "updatedAt": "2026-12-04T12:34:03.485Z"
+      "revision": "08d614e9ee5a442d",
+      "bytes": 105312,
+      "updatedAt": "2026-12-10T14:42:06.625Z"
     }
   }
 }

@@ -1,9 +1,10 @@
 import * as React from 'react'
-import { Badge, Button, Card, CardContent, CardHeader, Empty, HtmlContent, Progress, Switch } from '@ui'
+import { Button } from '@ui'
 import { t } from '../i18n'
 import { updatePageUrl } from '../../../ui-shared/updates'
 import { setAboutTab } from './about-tab-state'
 import { clientVersion, target } from './desktop-connection'
+import { UpdateSettingsDialog } from './update-settings'
 import {
   errorMessage,
   handleExternalClick,
@@ -23,16 +24,17 @@ import {
   readInstallPreflight,
   subscribeInstallProgress,
 } from './update-install-flow'
+import {
+  SlidersIcon,
+  UpdateCardView,
+  localPlatformTag,
+  type UpdateBadgeTone,
+  type UpdatePrimaryAction,
+  type UpdateProgressInfo,
+} from './update-card-view'
 
-type BadgeTone = '' | 'ok' | 'warn' | 'bad'
+type BadgeTone = UpdateBadgeTone
 type Phase = 'idle' | 'downloading' | 'failed' | 'ready'
-
-const BADGE_VARIANT: Record<BadgeTone, 'outline' | 'success' | 'warning' | 'destructive'> = {
-  '': 'outline',
-  ok: 'success',
-  warn: 'warning',
-  bad: 'destructive',
-}
 
 type Snapshot = {
   info: UpdateInfo | null
@@ -46,6 +48,9 @@ type Snapshot = {
   stateText: string
   stateError: boolean
   percent: number
+  downloadName: string
+  downloadDetail: string
+  preparing: boolean
   phase: Phase
   readyPath: string
   checking: boolean
@@ -65,6 +70,9 @@ const INITIAL: Snapshot = {
   stateText: t('点击「检查更新」查询桌面客户端最新版本。'),
   stateError: false,
   percent: 0,
+  downloadName: '',
+  downloadDetail: '',
+  preparing: false,
   phase: 'idle',
   readyPath: '',
   checking: false,
@@ -78,6 +86,15 @@ let busy = false
 let autoInstalledPath: string | null = null
 let pollTimer: number | null = null
 let startupChecked = false
+let eventSubscribed = false
+
+function ensureStatusSubscription(): void {
+  if (eventSubscribed || !target()) return
+  const unsub = shared().workbuddyDesktop?.onClientUpdateStatus?.((info) => {
+    if (info && typeof info === 'object') applySnapshot(info)
+  })
+  if (typeof unsub === 'function') eventSubscribed = true
+}
 
 function publish(patch: Partial<Snapshot>): void {
   snap = { ...snap, ...patch }
@@ -226,11 +243,7 @@ function renderCheckState(): void {
     publish({
       badgeText: t('有新版本'),
       badgeTone: 'warn',
-      stateText: t('发现新版本 {latest}（当前 {current}）。{at}', {
-        latest: String(info.latestVersion || ''),
-        current: String(info.currentVersion || snap.currentVersion || ''),
-        at,
-      }),
+      stateText: '',
       stateError: false,
     })
     return
@@ -239,10 +252,7 @@ function renderCheckState(): void {
     publish({
       badgeText: t('已是最新'),
       badgeTone: 'ok',
-      stateText: t('当前已是最新版本（{current}）。{at}', {
-        current: String(info.currentVersion || snap.currentVersion || ''),
-        at,
-      }),
+      stateText: '',
       stateError: false,
     })
     return
@@ -332,26 +342,23 @@ function renderTask(task: DownloadTask | null | undefined): boolean {
     const percent = Math.max(0, Math.min(100, Number(task.percent) || 0))
     const mb = (Number(task.received) || 0) / 1024 / 1024
     const totalMb = (Number(task.total) || 0) / 1024 / 1024
+    const preparing = Boolean(task.preparing)
     publish({
       phase: 'downloading',
       percent,
+      downloadName: task.filename || t('安装包'),
+      downloadDetail: preparing || totalMb <= 0 ? '' : `${percent}% · ${mb.toFixed(1)} / ${totalMb.toFixed(1)} MB`,
+      preparing,
       installFailed: false,
       badgeText: t('下载中'),
       badgeTone: 'warn',
-      stateText: task.preparing
-        ? t('正在校验更新信息…')
-        : t('正在下载 {name}：{percent}%（{received} / {total} MB）', {
-          name: task.filename || t('安装包'),
-          percent,
-          received: mb.toFixed(1),
-          total: totalMb.toFixed(1),
-        }),
+      stateText: downloadHint(snap.info),
       stateError: false,
     })
     return true
   }
   stopPolling()
-  publish({ percent: 0 })
+  publish({ percent: 0, downloadName: '', downloadDetail: '', preparing: false })
   if (task.error) {
     publish({
       phase: 'failed',
@@ -526,25 +533,23 @@ async function check(): Promise<UpdateInfo | null> {
 async function syncOnStartup(): Promise<void> {
   if (!target() || startupChecked) return
   startupChecked = true
+  ensureStatusSubscription()
   await load()
-  if (!snap.info?.checked) {
+  let autoEnabled = true
+  try {
+    const schedule = await shared().workbuddyDesktop?.getClientUpdateSchedule?.()
+    if (schedule && typeof schedule.enabled === 'boolean') autoEnabled = schedule.enabled
+  } catch {
+    /* 保持默认行为 */
+  }
+  if (autoEnabled && !snap.info?.checked) {
     await check()
   }
 }
 
-async function toggleBeta(enabled: boolean): Promise<void> {
-  const api = shared().workbuddyDesktop
-  if (!api?.setClientUpdateChannels || snap.savingChannel) return
-  publish({ savingChannel: true })
-  try {
-    const next = await api.setClientUpdateChannels({ stable: true, beta: enabled })
-    if (next) publish({ channels: next })
-    publish({ savingChannel: false })
-    await check()
-  } catch (error) {
-    publish({ savingChannel: false })
-    toast(t('切换更新通道失败：{error}', { error: errorMessage(error) }), 'err')
-  }
+async function handleChannelsSaved(): Promise<void> {
+  await load()
+  await check()
 }
 
 async function downloadOrCancel(): Promise<void> {
@@ -591,6 +596,9 @@ async function downloadOrCancel(): Promise<void> {
       phase: 'downloading',
       readyPath: '',
       percent: 0,
+      downloadName: asset.name || t('安装包'),
+      downloadDetail: '',
+      preparing: true,
       badgeText: t('下载中'),
       badgeTone: 'warn',
       stateText: downloadHint(current.info),
@@ -631,14 +639,15 @@ async function focusAndDownload(): Promise<void> {
   }
 }
 
-function actionButton(state: Snapshot): { label: string; disabled: boolean } | null {
-  if (state.phase === 'downloading') return { label: t('取消下载'), disabled: state.actionBusy }
-  if (state.phase === 'ready') return { label: installButtonText(state.info), disabled: state.actionBusy }
-  if (state.phase === 'failed') return { label: t('重试下载'), disabled: state.actionBusy }
+function actionButton(state: Snapshot): { label: string; disabled: boolean; kind: UpdatePrimaryAction['kind'] } | null {
+  if (state.phase === 'downloading') return { label: t('取消下载'), disabled: state.actionBusy, kind: 'cancel' }
+  if (state.phase === 'ready') return { label: installButtonText(state.info), disabled: state.actionBusy, kind: 'primary' }
+  if (state.phase === 'failed') return { label: t('重试下载'), disabled: state.actionBusy, kind: 'primary' }
   if (state.info?.hasUpdate === true) {
     return {
       label: state.info.asset?.url ? t('下载并安装') : t('前往官网下载'),
       disabled: state.actionBusy,
+      kind: state.info.asset?.url ? 'primary' : 'manual',
     }
   }
   return null
@@ -651,142 +660,122 @@ export function useClientUpdateSnapshot(): Snapshot {
 export function DesktopClientUpdateCard() {
   const remote = target()
   const state = useClientUpdateSnapshot()
+  const [settingsOpen, setSettingsOpen] = React.useState(false)
 
   React.useEffect(() => {
     if (!remote) return
+    ensureStatusSubscription()
     void load()
   }, [remote])
 
   if (!remote) return null
 
   const button = actionButton(state)
-  const latestLabel = state.info?.latestVersion
-    ? (state.info.prerelease
-      ? t('{version}（预发布）', { version: state.info.latestVersion })
-      : state.info.latestVersion)
-    : '—'
+  const latestVersion = String(state.info?.latestVersion || '').trim() || '—'
   const notes = String(state.info?.notes || '').trim()
   const html = notes ? markdownHtml(notes) : ''
   const pageUrl = updatePageUrl(state.info?.pageUrl)
   const published = formatDateTime(state.info?.publishedAt)
-  const tag = String(state.info?.latestVersion || '').trim()
-  const logMeta = tag
-    ? `${tag}${state.checkedAt ? t(' · 检查于 {time}', { time: formatClock(state.checkedAt) }) : ''}`
-    : ''
+  const notesVersion = String(state.info?.latestVersion || '').trim()
+  const checkedAtText = state.checkedAt ? t('检查于 {time}', { time: formatClock(state.checkedAt) }) : ''
+
+  const isWarning = !state.stateError && Boolean(state.stateText) && (
+    (state.info?.hasUpdate === true && !state.info.asset?.url)
+    || (Boolean(state.info?.checked) && state.info?.hasUpdate == null)
+  )
+
+  const progress: UpdateProgressInfo | null = state.phase === 'downloading'
+    ? {
+      label: state.preparing
+        ? t('正在校验更新信息…')
+        : t('正在下载 {name}', { name: state.downloadName || t('安装包') }),
+      detail: state.downloadDetail,
+      percent: state.percent,
+      spinning: state.preparing || state.percent === 0,
+    }
+    : null
+
+  const settingsControl = (
+    <Button
+      id='btn-client-update-settings'
+      variant='outline'
+      size='sm'
+      title={t('更新设置')}
+      onClick={() => setSettingsOpen(true)}
+    >
+      <SlidersIcon />
+      {t('更新设置')}
+    </Button>
+  )
+
+  const fallbackActions = state.installFailed && state.readyPath ? (
+    <>
+      <Button
+        type='button'
+        size='sm'
+        variant='destructive'
+        disabled={state.actionBusy}
+        onClick={() => void forceInstallReady()}
+      >
+        {t('强制退出并安装')}
+      </Button>
+      <Button
+        type='button'
+        size='sm'
+        variant='outline'
+        disabled={state.actionBusy}
+        onClick={() => void openDownloadFolder(state.readyPath)}
+      >
+        {t('打开安装包目录')}
+      </Button>
+    </>
+  ) : null
 
   return (
-    <Card render={<section />} id='desktop-client-update-card' className='panel' onClick={handleExternalClick}>
-      <CardHeader className='panel-head'>
-        <h2>{t('桌面客户端')}</h2>
-        <Badge variant={BADGE_VARIANT[state.badgeTone]}>{state.badgeText}</Badge>
-        <div className='head-actions'>
-          <label className='inline-flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground select-none'>
-            <Switch
-              checked={state.channels.beta}
-              disabled={state.savingChannel || state.checking}
-              onCheckedChange={(checked) => void toggleBeta(checked)}
-              aria-label={t('包含 beta 版')}
-            />
-            <span>{t('包含 beta 版')}</span>
-          </label>
-          <Button variant='outline' disabled={state.checking} onClick={() => void check()}>
-            {state.checking ? t('检查中…') : t('检查更新')}
-          </Button>
-          {button ? (
-            <Button variant='default' disabled={button.disabled} onClick={() => void downloadOrCancel()}>
-              {button.label}
-            </Button>
-          ) : null}
-        </div>
-      </CardHeader>
-      <CardContent className='panel-body'>
-        <div className='update-version'>
-          <span className='version-pill'>
-            <span className='k'>{t('当前客户端')}</span>
-            <span className='v'>{state.currentVersion || '—'}</span>
-          </span>
-          <span className='version-arrow'>→</span>
-          <span className='version-pill new'>
-            <span className='k'>{t('最新版本')}</span>
-            <span className='v'>{latestLabel}</span>
-          </span>
-        </div>
-
-        <div className='detail' style={state.stateError ? { color: 'var(--danger)' } : undefined}>
-          {state.stateText}
-        </div>
-
-        {state.installFailed && state.readyPath ? (
-          <div className='mt-2 flex flex-wrap items-center gap-2'>
-            <Button
-              type='button'
-              size='sm'
-              variant='destructive'
-              disabled={state.actionBusy}
-              onClick={() => void forceInstallReady()}
-            >
-              {t('强制退出并安装')}
-            </Button>
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              disabled={state.actionBusy}
-              onClick={() => void openDownloadFolder(state.readyPath)}
-            >
-              {t('打开安装包目录')}
-            </Button>
-          </div>
-        ) : null}
-
-        {state.phase === 'downloading' && state.percent > 0 && state.percent < 100
-          ? <Progress value={state.percent} />
-          : null}
-
-        <div className='update-log'>
-          <div className='update-log-head'>
-            <span className='update-log-title'>{t('更新日志')}</span>
-            <span className='update-log-meta'>{logMeta}</span>
-          </div>
-          <div className='update-log-body'>
-            {notes ? (
-              <div className='rel-note'>
-                <div className='rel-note-head'>
-                  <span className='rel-tag'>{String(state.info?.latestVersion || t('最新版本'))}</span>
-                  {state.info?.prerelease === true ? <Badge shape='tag' variant='warning'>{t('预发布')}</Badge> : null}
-                  {pageUrl ? (
-                    <a
-                      className='rel-head-link'
-                      href={pageUrl}
-                      data-external={pageUrl}
-                      target='_blank'
-                      rel='noopener'
-                      title={t('在浏览器中打开官网发布页')}
-                    >
-                      {t('在官网查看完整说明')}
-                    </a>
-                  ) : null}
-                  {published ? <span className='rel-date'>{published}</span> : null}
-                </div>
-                <div className='rel-note-body'>
-                  {html ? <HtmlContent className='md-body' html={html} /> : (
-                    <div className='md-body'>
-                      <Empty className='md-body-empty'>{t('这个版本没有填写发布说明。')}</Empty>
-                    </div>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <div className='update-log-hint'>
-                {state.info?.checked
-                  ? t('这个版本没有填写发布说明。')
-                  : t('点击「检查更新」后，这里会显示最新版本的更新说明。')}
-              </div>
-            )}
-          </div>
-        </div>
-      </CardContent>
-    </Card>
+    <>
+      <UpdateCardView
+        id='desktop-client-update-card'
+        title={t('桌面客户端')}
+        envTag={localPlatformTag()}
+        tip={t('桌面客户端通过官网检查并校验本机安装包，更新客户端不会影响远端服务器运行；检查计划、更新通道与出网代理可在「更新设置」中独立配置。')}
+        badgeText={state.badgeText}
+        badgeTone={state.badgeTone}
+        settingsControl={settingsControl}
+        checking={state.checking}
+        checkDisabled={state.checking}
+        onCheck={() => void check()}
+        primaryAction={button ? { ...button, onClick: () => void downloadOrCancel() } : null}
+        currentVersion={state.currentVersion || '—'}
+        latestVersion={latestVersion}
+        hasUpdate={state.info?.hasUpdate === true}
+        prerelease={state.info?.prerelease === true}
+        betaEnabled={state.channels.beta}
+        statusNote={!state.stateError && !isWarning ? state.stateText : ''}
+        checkedAtText={checkedAtText}
+        errorText={state.stateError ? state.stateText : ''}
+        warningText={isWarning ? state.stateText : ''}
+        fallbackActions={fallbackActions}
+        progress={progress}
+        notes={{
+          version: notesVersion,
+          publishedAt: published,
+          pageUrl,
+          html,
+          hasNotes: Boolean(notes),
+          checked: Boolean(state.info?.checked),
+        }}
+        onClick={handleExternalClick}
+      />
+      {settingsOpen ? (
+        <UpdateSettingsDialog
+          open
+          target='client'
+          title={`${t('更新设置')} · ${t('桌面客户端')}`}
+          onChannelsSaved={handleChannelsSaved}
+          onClose={() => setSettingsOpen(false)}
+        />
+      ) : null}
+    </>
   )
 }
 

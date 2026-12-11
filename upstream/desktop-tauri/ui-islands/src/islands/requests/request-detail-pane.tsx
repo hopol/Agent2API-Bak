@@ -19,6 +19,7 @@ import type { ReplayRow, RouteDecision } from '../routing-types'
 import { numberText } from '../accounts-shared'
 import { ClientIcon, ProviderIcon } from './request-brand'
 import { formatModelWithReasoning } from './request-cells'
+import { describeLocalDirectSource, useClientDeviceIdentity } from './local-direct-device'
 import { measureRequestSpeed, resolveStreamState, speedDetailHint } from './request-speed'
 import { RequestTimingWaterfall } from './request-timing-waterfall'
 import { privacyActionLabel, privacyKindLabel } from '../settings-privacy-model'
@@ -67,6 +68,8 @@ export type RequestRow = {
   model?: unknown
   clientModel?: unknown
   upstreamModel?: unknown
+  downstreamRequestId?: unknown
+  upstreamRequestId?: unknown
   clientReasoning?: unknown
   upstreamReasoning?: unknown
   clientProtocol?: unknown
@@ -85,6 +88,8 @@ export type RequestRow = {
   apiKeyName?: string
   apiKeySource?: string
   origin?: string
+  deviceId?: string
+  deviceName?: string
   localDirect?: {
     agentId?: string
     rootKind?: string
@@ -95,6 +100,8 @@ export type RequestRow = {
     responseId?: string
     transcriptPath?: string
     dbPath?: string
+    deviceId?: string
+    deviceName?: string
   }
 } & ProviderFields
 
@@ -403,6 +410,7 @@ function localRootKindLabel(kind?: string): string {
     case 'insiders': return t('Insiders 版')
     case 'cli': return 'CLI (agy)'
     case 't3_acp': return 'T3 Code ACP'
+    case 'orca_acp': return 'Orca Antigravity'
     case 'wsl': return 'WSL'
     case 'custom': return t('自定义目录')
     default: return kind || '—'
@@ -420,6 +428,9 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
   const account = String(row.accountName ?? '').trim()
   const clientLabel = requestClientLabel(row, t)
   const apiKeyLabel = requestApiKeyLabel(row, t)
+  const requestId = String(row.id ?? '').trim()
+  const downstreamRequestId = String(row.downstreamRequestId ?? '').trim()
+  const upstreamRequestId = String(row.upstreamRequestId ?? '').trim()
 
   const clientModel = String(row.clientModel ?? '').trim()
   const upstreamModel = String(row.upstreamModel ?? '').trim()
@@ -481,6 +492,17 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
       ].filter(Boolean).join(' · ')
 
   const details = Array.isArray(row.attemptDetails) ? row.attemptDetails : []
+  const currentDevice = useClientDeviceIdentity()
+  const localDirectInfo = row.origin === 'local_direct'
+    ? describeLocalDirectSource(
+      {
+        deviceId: row.localDirect?.deviceId ?? row.deviceId,
+        deviceName: row.localDirect?.deviceName ?? row.deviceName,
+      },
+      currentDevice,
+      t,
+    )
+    : null
   const hits = Array.isArray(row.sensitiveHits) ? row.sensitiveHits : []
   const privacyHits = Array.isArray(row.privacyHits) ? row.privacyHits : []
   const hasVision = Boolean(visionDetail(row.route))
@@ -521,8 +543,10 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
                   {streamState === 'stream' ? t('流式') : t('非流式')}
                 </Badge>
               ) : null}
-              {row.origin === 'local_direct' ? (
-                <Badge variant='info' shape='tag'>{t('本机直连')}</Badge>
+              {localDirectInfo ? (
+                <Badge variant='info' shape='tag' title={localDirectInfo.tooltip}>
+                  {localDirectInfo.shortLabel}
+                </Badge>
               ) : null}
               {row.isTest ? (
                 <Badge variant='brand' shape='tag'
@@ -570,6 +594,34 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
           </div>
         </div>
       </div>
+
+      {requestId || upstreamRequestId || downstreamRequestId ? (
+        <div className='req-detail-group'>
+          <div className='req-detail-group-head'>
+            <span className='req-detail-group-title'>{t('请求 ID')}</span>
+          </div>
+          <div className='req-detail-dl'>
+            <div className='req-detail-row'>
+              <span className='req-detail-k'>{t('请求 ID')}</span>
+              <span className={cn('req-detail-v is-mono select-all', !requestId && 'is-muted')}>
+                {requestId || '—'}
+              </span>
+            </div>
+            <div className='req-detail-row'>
+              <span className='req-detail-k'>{t('上游 Request ID')}</span>
+              <span className={cn('req-detail-v is-mono select-all', !upstreamRequestId && 'is-muted')}>
+                {upstreamRequestId || '—'}
+              </span>
+            </div>
+            <div className='req-detail-row'>
+              <span className='req-detail-k'>{t('下游 Request ID')}</span>
+              <span className={cn('req-detail-v is-mono select-all', !downstreamRequestId && 'is-muted')}>
+                {downstreamRequestId || '—'}
+              </span>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* 四宫格核心指标 */}
       <div className='req-detail-kpi-grid'>
@@ -745,6 +797,19 @@ export function RequestDetailPane({ row, loadingDetail = false }: { row: Request
             </div>
             <div className='req-detail-id-card'>
               <div className='req-detail-id-body'>
+                {localDirectInfo ? (
+                  <div className='req-detail-id-kv'>
+                    <span className='req-detail-id-k'>{t('来源设备')}</span>
+                    <span className='inline-flex flex-wrap items-center gap-1.5 font-sans text-[12px] text-foreground'>
+                      <span>{localDirectInfo.deviceLabel}</span>
+                      {localDirectInfo.isCurrentDevice && Boolean(row.localDirect.deviceId || row.deviceId) ? (
+                        <Badge variant='outline' shape='tag'>{t('当前电脑')}</Badge>
+                      ) : localDirectInfo.isRemoteServer ? (
+                        <Badge variant='outline' shape='tag'>{t('远程服务器')}</Badge>
+                      ) : null}
+                    </span>
+                  </div>
+                ) : null}
                 {row.localDirect.conversationTitle ? (
                   <div className='req-detail-id-kv'>
                     <span className='req-detail-id-k'>{t('对话标题')}</span>

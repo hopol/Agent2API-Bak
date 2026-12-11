@@ -129,8 +129,7 @@ pub struct Context {
 
 impl Context {
     pub fn new(shared: Arc<Shared>, params: &Value, sink: Option<Sink>, call_deadline: tokio::time::Instant) -> Self {
-        let system_proxy_when_unset = shared.system_proxy_when_unset.load(Ordering::Acquire)
-            && params["proxy_override"] != true && params["proxy"].is_null();
+        let system_proxy_when_unset = params["proxy_override"] != true && params["proxy"].is_null();
         Self {
             shared, call_deadline, account: params["account"].as_str().unwrap_or("").to_string(),
             identity: String::new(), origin_binding: None, usage_query: false, account_maintenance: false, verification: None, claim_owner: None, checkin_call: None, managed: None, kiro_execution: None,
@@ -141,7 +140,7 @@ impl Context {
             client_stream: sink.as_ref().and_then(|_| params["client_stream"].as_bool()),
             proxy: params.get("proxy").cloned().unwrap_or(Value::Null),
             proxy_selected: params.get("proxy").is_some(),
-            proxy_direct_override: params["proxy_override"] == true,
+            proxy_direct_override: params["proxy_override"] == true && params["proxy"].is_null(),
             system_proxy_when_unset, user_agent: None,
             trace: params.get("plugin_trace").cloned().unwrap_or(Value::Null),
             sink, head_sent: false, upstream_protocol_explicit: false, upstream_protocol_noted: false,

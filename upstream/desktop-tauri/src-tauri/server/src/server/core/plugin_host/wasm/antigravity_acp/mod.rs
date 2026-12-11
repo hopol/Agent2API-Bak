@@ -4,12 +4,21 @@
 mod acp_proto;
 mod binary;
 mod cli;
+mod cloak;
+mod debug_capture;
+mod history_gc;
 mod local_active;
 mod login;
 mod mcp;
+mod output_guard;
+mod pool;
 mod profile;
 mod prompt;
+mod prompt_guard;
+mod step_usage;
+mod tool_gate;
 mod turn;
+mod usage_cli;
 
 use std::sync::Arc;
 
@@ -20,9 +29,20 @@ use super::context::{Context, Shared};
 pub(crate) use local_active::detect_active_accounts as detect_local_active_accounts;
 pub use local_active::detect_active_emails as detect_local_active_emails;
 pub use mcp::{run_mcp_stdio_bridge, INTERNAL_BRIDGE_ARG};
-pub(crate) use turn::AgyPool;
+pub(crate) use pool::AgyPool;
+pub use tool_gate::{run_tool_gate, INTERNAL_TOOL_GATE_ARG};
 
 pub const CAPABILITY: &str = "antigravity.acp.v1";
+
+pub(crate) fn managed_binary_path() -> std::path::PathBuf {
+    binary::managed_path()
+}
+
+pub(crate) fn auto_discovered_path() -> Option<String> {
+    binary::discover(None)
+        .ok()
+        .map(|found| found.path.display().to_string())
+}
 
 pub(crate) fn close_logins_for_shared(shared: &Arc<Shared>) {
     login::close_for_shared(shared);
@@ -88,7 +108,7 @@ pub(super) async fn invoke(
             .await
         }
         "agy.acp.models" => cli::list_models(context, params).await,
-        "agy.acp.usage" => cli::query_usage(context, params).await,
+        "agy.acp.usage" => usage_cli::query_usage(context, params).await,
         "agy.acp.refresh" => cli::refresh_token(context, params).await,
         "agy.acp.verify_import" => cli::verify_import(context, params).await,
         "agy.acp.login.start" => login::start(context, params).await,
