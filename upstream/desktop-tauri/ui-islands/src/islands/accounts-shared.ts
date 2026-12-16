@@ -115,6 +115,7 @@ export type BatchAccountsPayload = {
   maxConcurrent?: number
   maxRpm?: number
   rpmWaitSeconds?: number
+  codexServiceTier?: string
   usageQuery?: UsageQuerySettings
   limiterGroups?: LimiterGroup[]
   limiters?: LimiterRule[]
@@ -245,6 +246,7 @@ export type AccountRecord = {
   maxConcurrent?: number
   maxRpm?: number
   rpmWaitSeconds?: number
+  codexServiceTier?: string
   allowRouteSkip?: boolean
   checkinAt?: number
   /**
@@ -577,12 +579,14 @@ export type SharedWindow = {
       headers?: Record<string, string>
       extraBody?: Record<string, unknown>
       extraBodyMode?: 'default' | 'override' | string
+      imagesEditStyle?: 'multipart' | 'json' | string
     } | null | undefined>
     update?: (patch: {
       id: string; name: string; protocol: string; baseUrl: string; clientEmulation?: string
       headers?: Record<string, string>
       extraBody?: Record<string, unknown>
       extraBodyMode?: 'default' | 'override'
+      imagesEditStyle?: 'multipart' | 'json'
     }) => Promise<unknown>
     remove?: (id: string) => Promise<boolean>
   }

@@ -85,20 +85,22 @@ pub(super) async fn execute_single_target_for_parallel(
 
     let direct = match ctx.proxy_override {
         Some(override_proxy) => override_proxy.is_direct(),
-        None => {
-            target
-                .account
-                .as_ref()
-                .and_then(|account| account.pointer("/proxy/source"))
-                .and_then(Value::as_str)
-                == Some("direct")
-        }
+        None => target.account.as_ref().is_some_and(|account| {
+            crate::server::core::proxies::is_direct_config(account.get("proxy"))
+        }),
+    };
+    let egress_direct = match ctx.proxy_override {
+        Some(override_proxy) => override_proxy.is_direct(),
+        None => direct || (target.proxy.is_none()
+            && !crate::server::core::custom_providers::is_custom_provider_id(&target.provider)
+            && crate::server::core::providers::kind_from_id(&target.provider)
+                .is_some_and(|kind| !crate::server::core::providers::adapter::adapter_for(kind).system_proxy_when_unset())),
     };
     crate::server::core::plugin_host::account_egress::select(
         &target.provider,
         target.account_id.as_deref().unwrap_or(""),
         target.proxy.as_ref(),
-        direct,
+        egress_direct,
     );
 
     // 并发分支不做原地睡眠重发，快速失败交由并发窗口立即补位。
@@ -568,6 +570,7 @@ pub(super) async fn execute_single_target_for_parallel(
     enum ParallelGate {
         Live(reqwest::Response),
         Held(refusal::HeldHead),
+        ResponsesChecked(super::native::CheckedResponsesStream),
     }
     let refusal_finishes = adapter.stream_refusal_finishes();
     let refusal_markers = adapter.stream_refusal_markers();
@@ -633,6 +636,33 @@ pub(super) async fn execute_single_target_for_parallel(
             return Err(error);
         }
         ParallelGate::Held(head)
+    } else if response_protocol == UpstreamResponse::Responses
+        && response.status().is_success()
+        && super::native::is_event_stream_response(response.headers())
+    {
+        match super::native::check_responses_start(response, adapter, &branch_telemetry).await {
+            Ok(checked) => ParallelGate::ResponsesChecked(checked),
+            Err(failure) => {
+                let status = u16::try_from(failure.error.status_code).unwrap_or(502);
+                let decision = super::error_policy::decide_with(
+                    &budget.policy,
+                    provider_id,
+                    &wire_model,
+                    &failure.class,
+                    status,
+                    &failure.body,
+                    false,
+                    false,
+                );
+                let mut error = failure.error;
+                super::error_policy::attach(&mut error, &decision);
+                branch_telemetry.finish_last_attempt(
+                    Some(i64::from(error.status_code)),
+                    Some(&error.message),
+                );
+                return Err(error);
+            }
+        }
     } else {
         ParallelGate::Live(response)
     };
@@ -674,6 +704,57 @@ pub(super) async fn execute_single_target_for_parallel(
                 log_aggregated(&aggregated);
                 ForwardOutcome::Completion {
                     body: aggregated.body,
+                }
+            }
+        }
+        ParallelGate::ResponsesChecked(checked) => {
+            if subscription_native.is_some() && response_protocol == UpstreamResponse::Responses {
+                ForwardOutcome::Native(
+                    super::native::receive_checked(
+                        checked,
+                        crate::server::core::protocol::native::WireProtocol::Responses,
+                        &model,
+                        ctx.stream,
+                        branch_telemetry.clone(),
+                        &mut no_slot,
+                        &mut branch_connections,
+                    )
+                    .await?,
+                )
+            } else {
+                let status = checked.status;
+                let translated: futures::stream::BoxStream<'static, Result<Bytes, io::Error>> =
+                    Box::pin(
+                        super::responses_translate::ResponsesToChatStream::from_stream(
+                            checked.source,
+                            &wire_model,
+                            &branch_telemetry,
+                        ),
+                    );
+                if ctx.stream {
+                    crate::server::core::plugin_host::hold_adapter(
+                        ForwardOutcome::Stream {
+                            status,
+                            stream: Box::new(super::ForwardStream::from_translated(
+                                translated,
+                                None,
+                                branch_connections.handoff(),
+                                branch_telemetry.clone(),
+                                response_policy,
+                            )),
+                        },
+                        adapter_handle,
+                    )
+                } else {
+                    let aggregated = super::aggregate::aggregate_frame_stream(
+                        translated,
+                        branch_telemetry.clone(),
+                        response_policy,
+                    )
+                    .await?;
+                    ForwardOutcome::Completion {
+                        body: aggregated.body,
+                    }
                 }
             }
         }

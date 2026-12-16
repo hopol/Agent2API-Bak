@@ -122,6 +122,7 @@ pub const KEY_THIRD_PARTY_REASONING_COLLAPSE: &str = "thirdPartyReasoningCollaps
 /// 不自动查余额、不自动签到），方便多号场景先绑定独立代理后再手动启用；
 /// 已有账号重新登录或刷新凭证时保留原有启用状态，不受此开关影响。
 pub const KEY_NEW_ACCOUNTS_DISABLED_BY_DEFAULT: &str = "newAccountsDisabledByDefault";
+pub const KEY_CODEX_DEFAULT_SERVICE_TIER: &str = "codexDefaultServiceTier";
 
 /// **Cline 转发头的逐键覆盖**（config.json 键）。
 ///
@@ -536,8 +537,8 @@ pub const DEFAULT_REPORT_AUTO_REFRESH_SECONDS: i64 = 1;
 /// `scheduledTasks.updateCheck.interval` 的配置按原值跑（`interval_field`
 /// 只在键缺失或越界时才回落到默认），所以调整它不会改写老用户的设置。
 pub const DEFAULT_UPDATE_CHECK_MINUTES: i64 = 240;
-/// Magpie 插件清单与更新检查默认间隔（分钟）：6 小时。
-pub const DEFAULT_MAGPIE_PLUGIN_CHECK_MINUTES: i64 = 360;
+/// Magpie 插件清单与更新检查默认间隔（分钟）：10 分钟。
+pub const DEFAULT_MAGPIE_PLUGIN_CHECK_MINUTES: i64 = 10;
 
 /// 间隔型任务的取值范围。上下限分两套（分钟 / 秒），因为两类任务的合理区间
 /// 差着量级：后端维护任务按分钟（1 分钟～1 天），前端刷新按秒（1 秒～10 分钟）。
