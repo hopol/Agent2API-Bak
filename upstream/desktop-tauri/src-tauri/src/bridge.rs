@@ -1015,6 +1015,18 @@ const BRIDGE_JS: &str = r#"
     banIpAddress: payload => call('POST', '/api/panel/ip-blacklist/ban', payload || {}),
     unbanIpAddress: ip => call('POST', '/api/panel/ip-blacklist/unban', { ip: String(ip || '') }),
     clearIpBlacklist: () => call('POST', '/api/panel/ip-blacklist/clear', {}),
+    getIpWhitelist: () => call('GET', '/api/panel/ip-whitelist'),
+    saveIpWhitelistSettings: payload =>
+      call('PUT', '/api/panel/ip-whitelist/settings', payload || {}),
+    addIpWhitelistEntry: payload => call('POST', '/api/panel/ip-whitelist/add', payload || {}),
+    removeIpWhitelistEntry: cidr =>
+      call('POST', '/api/panel/ip-whitelist/remove', { cidr: String(cidr || '') }),
+    clearIpWhitelist: () => call('POST', '/api/panel/ip-whitelist/clear', {}),
+    getSafeEntry: () => call('GET', '/api/panel/safe-entry'),
+    saveSafeEntry: payload => call('PUT', '/api/panel/safe-entry', payload || {}),
+    getApiKeyManagement: () => call('GET', '/api/panel/api-key-management'),
+    saveApiKeyManagement: allow =>
+      call('PUT', '/api/panel/api-key-management', { allowApiKeyManagement: allow === true }),
 
     // ── models.dev 模型元数据（能力位与逐模型思考档位）──
     // 与 web_shim.rs 的同名方法逐字同形（桌面壳走 Tauri IPC，网页端走同源
@@ -1186,7 +1198,7 @@ const BRIDGE_JS: &str = r#"
     // 开关存配置（debugMode）：开启后转发层把上游原始报文（凭据类头已脱敏）
     // 落到统一库的 debug_traffic 表，请求日志页的「详情」列据此展示。
     getDebug: options => call('GET', options && options.lightweight ? '/api/debug?view=switch' : '/api/debug'),
-    saveDebug: enabled => call('PUT', '/api/debug', { debugMode: enabled }),
+    saveDebug: mode => call('PUT', '/api/debug', typeof mode === 'string' ? { mode } : { debugMode: mode }),
     // 按 id 取一条请求的原始报文（列表接口不返回报文，见后端 debug_api 的模块头）。
     // 找不到时后端给 404，前端据此显示「该请求没有保存原始报文」。
     getDebugTraffic: id => call('GET', '/api/debug/traffic?id=' + encodeURIComponent(id)),

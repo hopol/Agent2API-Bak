@@ -351,7 +351,7 @@ pub async fn panel_login(
             &ip_text,
             &message,
         );
-        return management_error(429, &message);
+        return crate::server::http::panel_ip_blocked_response(&blocked, &message);
     }
     if let Err(response) = check_captcha(&payload, state.local_panel).await {
         return response;
@@ -587,6 +587,175 @@ pub async fn panel_ip_blacklist_clear(
     logging::log("[Security]", &format!("✅ 已清空 IP 黑名单（共 {cleared} 条）"));
     let client_ip = optional_client_ip(&headers, &extensions);
     ok_json(access::ip_blacklist::snapshot(client_ip))
+}
+
+/// `GET /api/panel/api-key-management` —— 读取 API Key 访问普通管理接口的策略。
+pub async fn panel_api_key_management_get() -> Response {
+    ok_json(serde_json::json!({
+        "allowApiKeyManagement": crate::server::config::allow_api_key_management(),
+        "envOverride": crate::server::config::allow_api_key_management_env_override(),
+    }))
+}
+
+/// `PUT /api/panel/api-key-management` —— 更新 API Key 访问普通管理接口的策略（需管理员会话）。
+pub async fn panel_api_key_management_put(body: Bytes) -> Response {
+    let payload = match parse_body(&body) {
+        Ok(value) => value,
+        Err(error) => return management_error(400, &error.message),
+    };
+    let Some(enabled) = payload
+        .get("allowApiKeyManagement")
+        .and_then(serde_json::Value::as_bool)
+    else {
+        return management_error(400, "allowApiKeyManagement 必须是 true 或 false");
+    };
+    crate::server::config::set_allow_api_key_management(enabled);
+    logging::log(
+        "[Security]",
+        if enabled {
+            "✅ 已允许不受限 API Key 访问普通管理接口（高危安全设置仍需管理员会话）"
+        } else {
+            "✅ 已关闭 API Key 访问管理接口（管理面仅允许管理员会话）"
+        },
+    );
+    ok_json(serde_json::json!({
+        "allowApiKeyManagement": crate::server::config::allow_api_key_management(),
+        "envOverride": crate::server::config::allow_api_key_management_env_override(),
+    }))
+}
+
+/// `GET /api/panel/ip-whitelist` —— 读取全局 IP 白名单配置与规则。
+pub async fn panel_ip_whitelist_get(
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    let client_ip = optional_client_ip(&headers, &extensions);
+    ok_json(access::ip_whitelist::snapshot(client_ip))
+}
+
+/// `PUT /api/panel/ip-whitelist/settings` —— 更新全局 IP 白名单设置（含防自锁校验）。
+pub async fn panel_ip_whitelist_settings_put(
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    body: Bytes,
+) -> Response {
+    let payload = match parse_body(&body) {
+        Ok(value) => value,
+        Err(error) => return management_error(400, &error.message),
+    };
+    let requester_ip = optional_client_ip(&headers, &extensions);
+    let is_local_session = access::local_session_valid(&headers);
+    match access::ip_whitelist::update_settings(&payload, requester_ip, is_local_session) {
+        Ok(snapshot) => {
+            logging::log(
+                "[Security]",
+                &format!(
+                    "✅ 已更新 IP 白名单设置：启用={} 范围={} 豁免回环={}",
+                    snapshot["settings"]["enabled"].as_bool().unwrap_or(false),
+                    snapshot["settings"]["scope"].as_str().unwrap_or("all"),
+                    snapshot["settings"]["exemptLoopback"].as_bool().unwrap_or(true),
+                ),
+            );
+            ok_json(snapshot)
+        }
+        Err(message) => management_error(400, &message),
+    }
+}
+
+/// `POST /api/panel/ip-whitelist/add` —— 添加一条 IP / CIDR 白名单规则。
+pub async fn panel_ip_whitelist_add(
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    body: Bytes,
+) -> Response {
+    let payload = match parse_body(&body) {
+        Ok(value) => value,
+        Err(error) => return management_error(400, &error.message),
+    };
+    let cidr = body_str(&payload, "cidr");
+    let note = payload.get("note").and_then(serde_json::Value::as_str);
+    match access::ip_whitelist::add_entry(&cidr, note) {
+        Ok(entry) => {
+            logging::log("[Security]", &format!("✅ 已添加 IP 白名单规则：{}", entry.cidr));
+            let client_ip = optional_client_ip(&headers, &extensions);
+            ok_json(access::ip_whitelist::snapshot(client_ip))
+        }
+        Err(message) => management_error(400, &message),
+    }
+}
+
+/// `POST /api/panel/ip-whitelist/remove` —— 删除一条 IP / CIDR 白名单规则（含防自锁校验）。
+pub async fn panel_ip_whitelist_remove(
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    body: Bytes,
+) -> Response {
+    let payload = match parse_body(&body) {
+        Ok(value) => value,
+        Err(error) => return management_error(400, &error.message),
+    };
+    let cidr = body_str(&payload, "cidr");
+    let requester_ip = optional_client_ip(&headers, &extensions);
+    let is_local_session = access::local_session_valid(&headers);
+    match access::ip_whitelist::remove_entry(&cidr, requester_ip, is_local_session) {
+        Ok(removed) => {
+            if removed {
+                logging::log("[Security]", &format!("✅ 已移除 IP 白名单规则：{}", cidr.trim()));
+            }
+            ok_json(access::ip_whitelist::snapshot(requester_ip))
+        }
+        Err(message) => management_error(400, &message),
+    }
+}
+
+/// `POST /api/panel/ip-whitelist/clear` —— 清空全部手动添加的 IP 白名单规则（含防自锁校验）。
+pub async fn panel_ip_whitelist_clear(
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    let requester_ip = optional_client_ip(&headers, &extensions);
+    let is_local_session = access::local_session_valid(&headers);
+    match access::ip_whitelist::clear_all(requester_ip, is_local_session) {
+        Ok(cleared) => {
+            logging::log("[Security]", &format!("✅ 已清空 IP 白名单规则（共 {cleared} 条）"));
+            ok_json(access::ip_whitelist::snapshot(requester_ip))
+        }
+        Err(message) => management_error(400, &message),
+    }
+}
+
+/// `GET /api/panel/safe-entry` —— 读取管理面板登录安全入口配置。
+pub async fn panel_safe_entry_get() -> Response {
+    ok_json(access::safe_entry::snapshot())
+}
+
+/// `PUT /api/panel/safe-entry` —— 更新管理面板登录安全入口配置（响应自动下发新通行 Cookie 防自锁）。
+pub async fn panel_safe_entry_put(body: Bytes) -> Response {
+    let payload = match parse_body(&body) {
+        Ok(value) => value,
+        Err(error) => return management_error(400, &error.message),
+    };
+    match access::safe_entry::update(&payload) {
+        Ok((snapshot, set_cookie)) => {
+            let enabled = snapshot["effectiveEnabled"].as_bool().unwrap_or(false);
+            logging::log(
+                "[Security]",
+                if enabled {
+                    "✅ 已更新管理面板登录安全入口（旧入口通行凭证已失效）"
+                } else {
+                    "✅ 已关闭管理面板登录安全入口"
+                },
+            );
+            let mut response = ok_json(snapshot);
+            if let Some(cookie) = set_cookie {
+                if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+                    response.headers_mut().append(SET_COOKIE, value);
+                }
+            }
+            response
+        }
+        Err(message) => management_error(400, &message),
+    }
 }
 
 /// `GET /api/panel/account` —— 当前管理员信息（设置页「账户」）。

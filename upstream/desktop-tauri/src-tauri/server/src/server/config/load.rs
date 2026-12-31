@@ -89,22 +89,60 @@ fn number_u32(value: &Value) -> Option<u32> {
 /// 配置就会让库里出现配置键，但**迁移还没跑**（旧文件里可能还有别的键没搬完）。
 /// 标记键与迁移数据在同一个事务里落（见 `sql::import_conn`），所以「标记在」
 /// 等价于「这份旧文件已经完整导入过」，是唯一可靠的判据。
-pub(super) fn read_raw() -> Map<String, Value> {
+/// `read_raw_checked` 的返回：区分「正常读取/未挂库」与「读库报错后的降级回落」。
+pub(super) struct RawReadResult {
+    pub raw: Map<String, Value>,
+    pub db_read_failed: bool,
+}
+
+pub(super) fn read_raw_checked() -> RawReadResult {
     if let Some(db) = db() {
-        if let Some((raw, migrated)) = sql::read_snapshot(&db) {
-            // 迁移未完成：库里可能只有运行期写的零星几项，其余仍在旧文件里，
-            // 因此两份都要（旧文件里的项优先，它是用户完整的旧配置）。
-            // 迁移完成后（标记在）就以库为唯一真相，不再看文件。
-            if migrated {
-                return raw;
+        match sql::read_snapshot(&db) {
+            Ok(snap) => {
+                if !snap.skipped_keys.is_empty() {
+                    crate::server::logging::log(
+                        "[Config]",
+                        &format!(
+                            "⚠️ 读取配置时跳过异常配置键: {}",
+                            snap.skipped_keys.join(", ")
+                        ),
+                    );
+                }
+                // 迁移未完成：库里可能只有运行期写的零星几项，其余仍在旧文件里，
+                // 因此两份都要（旧文件里的项优先，它是用户完整的旧配置）。
+                // 迁移完成后（标记在）就以库为唯一真相，不再看文件。
+                let raw = if snap.migrated {
+                    snap.raw
+                } else {
+                    merge_legacy(snap.raw)
+                };
+                return RawReadResult {
+                    raw,
+                    db_read_failed: false,
+                };
             }
-            return merge_legacy(raw);
+            Err(err) => {
+                crate::server::logging::log(
+                    "[Config]",
+                    &format!(
+                        "⚠️ 从数据库读取配置失败，降级回落旧文件（已禁用整份配置删键写回）: {err}"
+                    ),
+                );
+                return RawReadResult {
+                    raw: read_legacy_file(),
+                    db_read_failed: true,
+                };
+            }
         }
     }
-    // 库读不出来（未装入 / 锁中毒 / SQL 出错）：回落旧文件，与改造前一致。
-    // 不在这里报错：这个函数在启动极早期就会被调用，而调用方（`init`）
-    // 已经能通过 `db()` 是否为空判断降级状态。
-    read_legacy_file()
+    RawReadResult {
+        raw: read_legacy_file(),
+        db_read_failed: false,
+    }
+}
+
+pub(super) fn read_raw() -> Map<String, Value> {
+    read_raw_checked().raw
 }
 
 /// 读旧 `{config_dir}/config.json`（缺失 / 损坏 / 类型不符都当空对象，
@@ -187,9 +225,11 @@ pub(super) fn build(raw: Map<String, Value>) -> RuntimeConfig {
         log_dir: string_field(&raw, KEY_LOG_DIR),
         request_stats_dir: string_field(&raw, KEY_REQUEST_STATS_DIR),
         debug_dir: string_field(&raw, KEY_DEBUG_DIR),
-        // 只有字面 `true` 算开启（手改文件写 "1" / "yes" 一律当关）：与
-        // 「写坏回落」同一取向 —— 这个开关控制是否把凭据落盘，宁可少采
-        debug_mode: raw.get(KEY_DEBUG_MODE).and_then(Value::as_bool).unwrap_or(false),
+        // 仅认合法布尔值与三档字符串（off / errors_only / all），写坏一律回落关闭。
+        debug_mode: raw
+            .get(KEY_DEBUG_MODE)
+            .and_then(DebugMode::from_json)
+            .unwrap_or(DebugMode::Off),
         sanitize: sanitize_config::from_raw(&raw),
         privacy: privacy_config::from_raw(&raw),
         // 只有字面 `false` 算关闭：**默认开**（缺失 → true）。改写语义无损
@@ -221,6 +261,10 @@ pub(super) fn build(raw: Map<String, Value>) -> RuntimeConfig {
             .unwrap_or(false),
         quota_api_enabled: raw
             .get(KEY_QUOTA_API_ENABLED)
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        allow_api_key_management: raw
+            .get(KEY_ALLOW_API_KEY_MANAGEMENT)
             .and_then(Value::as_bool)
             .unwrap_or(false),
         // AI 助手配置：容忍度与 cline_upstream_headers 一致（逐项容错、

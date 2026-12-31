@@ -12,6 +12,7 @@ import {
   saveAutoContinue,
   saveCompatSwitch,
   saveDebugMode,
+  type DebugModeLevel,
   savePrivacyQuickSettings,
   saveRetrySettings,
   saveTimeoutSettings,
@@ -26,12 +27,13 @@ import {
   formatDateTime,
   formatDuration,
   providerDisplayName,
+  syncProviderLabels,
 } from '../core/format'
 import { formatCost, pricingSourceLabel, syncPricingDisplay, usePricingDisplay } from '../core/pricing'
 import { t } from '../core/i18n'
 import { logContext, logSource, logSummary } from '../../../ui-shared/logs'
 import { describeRequestProtocol } from '../../../ui-shared/request-protocol'
-import { baseLabel, normalizeBase } from '../core/servers'
+import { baseLabel, normalizeEntryPath, parseServerInput } from '../core/servers'
 import { store, useStore } from '../core/store'
 import {
   BottomSheet,
@@ -55,18 +57,22 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
   const [editId, setEditId] = useState<string | undefined>(undefined)
   const [name, setName] = useState('')
   const [address, setAddress] = useState('')
+  const [entryPath, setEntryPath] = useState('')
   const [busy, setBusy] = useState(false)
 
   const handleSave = async () => {
-    const normalized = normalizeBase(address)
-    if (!normalized) {
+    const parsed = parseServerInput(address, entryPath)
+    if (!parsed) {
       store.toast('请输入合法的 IP 或域名地址', 'danger')
       return
     }
     setBusy(true)
     try {
-      const check = await probe(normalized)
-      store.upsertServer({ id: editId, name: name.trim(), base: normalized }, true)
+      const check = await probe(parsed.base)
+      store.upsertServer(
+        { id: editId, name: name.trim(), base: parsed.base, entryPath: parsed.entryPath || undefined },
+        true,
+      )
       if (check.ok) {
         store.toast(
           `已连接网关${check.version ? ` v${check.version}` : ''} (${check.latencyMs ?? 1} ms)`,
@@ -79,6 +85,7 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
       setEditId(undefined)
       setName('')
       setAddress('')
+      setEntryPath('')
     } catch (err) {
       store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
     } finally {
@@ -126,7 +133,7 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
                       className='fc-mono'
                       style={{ fontSize: 12, color: 'var(--fc-text-secondary)', marginTop: 2 }}
                     >
-                      {item.base}
+                      {item.entryPath ? `${item.base}/${normalizeEntryPath(item.entryPath)}` : item.base}
                     </div>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -139,6 +146,7 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
                         setEditId(item.id)
                         setName(item.name)
                         setAddress(item.base)
+                        setEntryPath(item.entryPath || '')
                       }}
                     >
                       编辑
@@ -182,6 +190,15 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
           onChange={e => setAddress(e.target.value)}
           placeholder='例如 192.168.1.10:3065 或 https://gw.example.com'
         />
+        <input
+          type='text'
+          className='fc-input fc-mono'
+          value={entryPath}
+          onChange={e => setEntryPath(e.target.value)}
+          placeholder='安全入口（选填，若服务器已启用则填写）'
+          autoCapitalize='off'
+          autoCorrect='off'
+        />
 
         <div style={{ display: 'flex', gap: 8 }}>
           {editId ? (
@@ -192,6 +209,7 @@ export function ServersSheet({ onClose }: { onClose: () => void }) {
                 setEditId(undefined)
                 setName('')
                 setAddress('')
+                setEntryPath('')
               }}
             >
               取消编辑
@@ -274,13 +292,18 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
   const [selected, setSelected] = useState<RequestRow | null>(null)
   const [busy, setBusy] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
+  const [clearOpen, setClearOpen] = useState(false)
+  const [clearing, setClearing] = useState(false)
+  const [clearReports, setClearReports] = useState(false)
 
   const loadFilters = async () => {
     try {
       const opts = await fetchRequestFilters()
+      const providers = Array.isArray(opts?.providers) ? opts.providers : []
+      syncProviderLabels(providers)
       setFilterOptions({
         models: Array.isArray(opts?.models) ? opts.models : [],
-        providers: Array.isArray(opts?.providers) ? opts.providers : [],
+        providers,
       })
     } catch {
       /* ignore */
@@ -350,6 +373,7 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
 
   const hasMore = entries.length < matchedTotal
   const hasExtraFilter = Boolean(providerFilter || modelFilter || timeRange !== 'all')
+  const hasAnyFilter = Boolean(filter !== 'all' || hasExtraFilter)
 
   const providerOptions: PickerOption[] = [
     { value: '', label: '全部提供商' },
@@ -387,16 +411,45 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
     }
   }
 
-  const handleClear = async () => {
+  const handleClear = async (clearAll: boolean) => {
+    if (clearing) return
+    setClearing(true)
     try {
-      await clearRequests('all')
-      setEntries([])
-      setMatchedTotal(0)
+      const bounds = resolveTimeBounds(timeRange)
+      const isAll = clearAll || !hasAnyFilter
+      const res = await clearRequests(
+        isAll
+          ? {
+              all: true,
+              clearRaw: true,
+              clearRequests: true,
+              clearReports: !hasAnyFilter ? clearReports : false,
+            }
+          : {
+              all: false,
+              status: filter === 'all' ? undefined : filter,
+              provider: providerFilter || undefined,
+              model: modelFilter || undefined,
+              start: bounds.start,
+              end: bounds.end,
+              clearRaw: true,
+              clearRequests: true,
+              clearReports: false,
+            },
+      )
+      setClearOpen(false)
+      setClearReports(false)
       setSelected(null)
-      void loadFilters()
-      store.toast('已清空请求日志', 'success')
+      const deleted = typeof res?.deleted === 'number' ? res.deleted : null
+      store.toast(
+        deleted !== null ? t('已清理 {n} 条请求记录', { n: deleted }) : t('已清空请求日志'),
+        'success',
+      )
+      await Promise.all([loadFilters(), load({ append: false, offset: 0 })])
     } catch (err) {
-      store.toast(err instanceof Error ? err.message : '清理失败', 'danger')
+      store.toast(err instanceof Error ? err.message : t('清理失败'), 'danger')
+    } finally {
+      setClearing(false)
     }
   }
 
@@ -497,7 +550,10 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
                 <button
                   type='button'
                   className='fc-btn is-danger is-sm is-pill'
-                  onClick={handleClear}
+                  onClick={() => {
+                    setClearReports(false)
+                    setClearOpen(true)
+                  }}
                 >
                   清空
                 </button>
@@ -733,6 +789,89 @@ export function RequestsSheet({ onClose }: { onClose: () => void }) {
         }}
         onClose={() => setPickerOpen(null)}
       />
+      <BottomSheet
+        open={clearOpen}
+        title={t('清理请求日志')}
+        onClose={() => {
+          if (!clearing) setClearOpen(false)
+        }}
+        footer={
+          hasAnyFilter ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
+              <div style={{ display: 'flex', gap: 10, width: '100%' }}>
+                <button
+                  type='button'
+                  className='fc-btn is-tonal'
+                  style={{ flex: 1 }}
+                  disabled={clearing}
+                  onClick={() => void handleClear(false)}
+                >
+                  {clearing ? t('清理中…') : t('仅清当前筛选')}
+                </button>
+                <button
+                  type='button'
+                  className='fc-btn is-danger'
+                  style={{ flex: 1 }}
+                  disabled={clearing}
+                  onClick={() => void handleClear(true)}
+                >
+                  {clearing ? t('清理中…') : t('清空全部记录')}
+                </button>
+              </div>
+              <button
+                type='button'
+                className='fc-btn'
+                style={{ width: '100%' }}
+                disabled={clearing}
+                onClick={() => setClearOpen(false)}
+              >
+                {t('取消')}
+              </button>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', gap: 10, width: '100%' }}>
+              <button
+                type='button'
+                className='fc-btn'
+                style={{ flex: 1 }}
+                disabled={clearing}
+                onClick={() => setClearOpen(false)}
+              >
+                {t('取消')}
+              </button>
+              <button
+                type='button'
+                className='fc-btn is-danger'
+                style={{ flex: 1 }}
+                disabled={clearing}
+                onClick={() => void handleClear(true)}
+              >
+                {clearing ? t('清理中…') : t('清空全部')}
+              </button>
+            </div>
+          )
+        }
+      >
+        <div style={{ fontSize: 14, color: 'var(--fc-text-secondary)', lineHeight: 1.5 }}>
+          {hasAnyFilter
+            ? t('可仅删除当前筛选命中的记录，或清空全部记录（均保留用量统计与报表）。')
+            : t('将清空全部请求记录与关联报文，默认保留用量统计与报表。')}
+        </div>
+        {!hasAnyFilter ? (
+          <ListGroup>
+            <ListItem
+              title={t('同时重置用量统计与报表')}
+              trailing={
+                <CommonSwitch
+                  checked={clearReports}
+                  disabled={clearing}
+                  onChange={setClearReports}
+                />
+              }
+            />
+          </ListGroup>
+        ) : null}
+      </BottomSheet>
     </>
   )
 }
@@ -748,10 +887,19 @@ const LOG_LEVELS: ReadonlyArray<{ id: LogLevelFilter; label: string }> = [
   { id: 'error', label: 'ERROR' },
 ]
 
+const DEBUG_MODE_CHOICES: Array<{ id: DebugModeLevel; label: string }> = [
+  { id: 'off', label: '关闭' },
+  { id: 'errors_only', label: '仅错误' },
+  { id: 'all', label: '全部' },
+]
+
 export function LogsSheet({ onClose }: { onClose: () => void }) {
   const [level, setLevel] = useState<LogLevelFilter>('all')
   const [logs, setLogs] = useState<LogEntry[]>([])
-  const [debugMode, setDebugMode] = useState(false)
+  const [debugMode, setDebugMode] = useState<DebugModeLevel>('off')
+  const [clearOpen, setClearOpen] = useState(false)
+  const [clearing, setClearing] = useState(false)
+  const hasFilter = level !== 'all'
 
   const load = async (lvl = level) => {
     try {
@@ -762,6 +910,26 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
     }
   }
 
+  const handleClear = async (clearAll: boolean) => {
+    if (clearing) return
+    setClearing(true)
+    try {
+      const isAll = clearAll || !hasFilter
+      const res = await clearLogs(isAll ? { all: true } : { level })
+      setClearOpen(false)
+      const removed = typeof res?.removed === 'number' ? res.removed : null
+      store.toast(
+        removed !== null ? t('已清理 {n} 条运行日志', { n: removed }) : t('已清空运行日志'),
+        'success',
+      )
+      await load(level)
+    } catch (err) {
+      store.toast(err instanceof Error ? err.message : t('清理失败'), 'danger')
+    } finally {
+      setClearing(false)
+    }
+  }
+
   useEffect(() => {
     void load(level)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -769,11 +937,18 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     fetchDebugMode()
-      .then(res => setDebugMode(Boolean(res.debugMode)))
+      .then(res => {
+        if (res.mode === 'off' || res.mode === 'errors_only' || res.mode === 'all') {
+          setDebugMode(res.mode)
+        } else {
+          setDebugMode(res.debugMode ? 'all' : 'off')
+        }
+      })
       .catch(() => {})
   }, [])
 
   return (
+    <>
     <BottomSheet
       open
       title='运行日志'
@@ -783,25 +958,38 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
           <ListGroup>
             <ListItem
               icon='terminal'
-              title='调试日志模式 (Debug)'
-              subtitle='输出详细的协议转换与上游交互日志'
-              trailing={
-                <CommonSwitch
-                  checked={debugMode}
-                  onChange={async next => {
-                    setDebugMode(next)
-                    try {
-                      await saveDebugMode(next)
-                      store.toast(next ? '已开启调试日志' : '已关闭调试日志', 'success')
-                    } catch (err) {
-                      setDebugMode(!next)
-                      store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
-                    }
-                  }}
-                />
+              title='调试模式'
+              subtitle={
+                debugMode === 'errors_only'
+                  ? '仅记录真实错误尝试的原始报文，正常请求不落盘'
+                  : debugMode === 'all'
+                    ? '记录全部请求的上下游原始报文与详细日志'
+                    : '关闭，不保存原始报文'
               }
             />
           </ListGroup>
+          <ConnectedButtonGroup
+            options={DEBUG_MODE_CHOICES}
+            value={debugMode}
+            onChange={async next => {
+              const prev = debugMode
+              setDebugMode(next)
+              try {
+                await saveDebugMode(next)
+                store.toast(
+                  next === 'all'
+                    ? '调试模式已设为「全部」'
+                    : next === 'errors_only'
+                      ? '调试模式已设为「仅错误」'
+                      : '调试模式已关闭',
+                  'success',
+                )
+              } catch (err) {
+                setDebugMode(prev)
+                store.toast(err instanceof Error ? err.message : '保存失败', 'danger')
+              }
+            }}
+          />
           <ConnectedButtonGroup options={LOG_LEVELS} value={level} onChange={setLevel} />
         </>
       }
@@ -818,15 +1006,7 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
             <button
               type='button'
               className='fc-btn is-danger is-sm is-pill'
-              onClick={async () => {
-                try {
-                  await clearLogs()
-                  setLogs([])
-                  store.toast('已清空运行日志', 'success')
-                } catch (err) {
-                  store.toast(err instanceof Error ? err.message : '清理失败', 'danger')
-                }
-              }}
+              onClick={() => setClearOpen(true)}
             >
               清空
             </button>
@@ -894,6 +1074,76 @@ export function LogsSheet({ onClose }: { onClose: () => void }) {
         })
       )}
     </BottomSheet>
+    <BottomSheet
+      open={clearOpen}
+      title={t('清空运行日志')}
+      onClose={() => {
+        if (!clearing) setClearOpen(false)
+      }}
+      footer={
+        hasFilter ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
+            <div style={{ display: 'flex', gap: 10, width: '100%' }}>
+              <button
+                type='button'
+                className='fc-btn is-tonal'
+                style={{ flex: 1 }}
+                disabled={clearing}
+                onClick={() => void handleClear(false)}
+              >
+                {clearing ? t('清理中…') : t('仅清当前筛选')}
+              </button>
+              <button
+                type='button'
+                className='fc-btn is-danger'
+                style={{ flex: 1 }}
+                disabled={clearing}
+                onClick={() => void handleClear(true)}
+              >
+                {clearing ? t('清理中…') : t('清空全部')}
+              </button>
+            </div>
+            <button
+              type='button'
+              className='fc-btn'
+              style={{ width: '100%' }}
+              disabled={clearing}
+              onClick={() => setClearOpen(false)}
+            >
+              {t('取消')}
+            </button>
+          </div>
+        ) : (
+          <div style={{ display: 'flex', gap: 10, width: '100%' }}>
+            <button
+              type='button'
+              className='fc-btn'
+              style={{ flex: 1 }}
+              disabled={clearing}
+              onClick={() => setClearOpen(false)}
+            >
+              {t('取消')}
+            </button>
+            <button
+              type='button'
+              className='fc-btn is-danger'
+              style={{ flex: 1 }}
+              disabled={clearing}
+              onClick={() => void handleClear(true)}
+            >
+              {clearing ? t('清理中…') : t('清空全部')}
+            </button>
+          </div>
+        )
+      }
+    >
+      <div style={{ fontSize: 14, color: 'var(--fc-text-secondary)', lineHeight: 1.5 }}>
+        {hasFilter
+          ? t('可仅删除当前筛选命中的日志，或清空全部日志。清空后无法恢复。')
+          : t('将清空全部运行日志，清空后无法恢复。')}
+      </div>
+    </BottomSheet>
+    </>
   )
 }
 

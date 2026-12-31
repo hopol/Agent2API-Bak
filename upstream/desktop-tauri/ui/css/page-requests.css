@@ -510,6 +510,11 @@
 .req-signal-seg.is-privacy-warn:hover {
   background: color-mix(in srgb, var(--warn) 20%, transparent);
 }
+.req-signal-seg.is-info .req-sig-ico { color: var(--info); }
+.req-signal-seg.is-info:hover {
+  background: color-mix(in srgb, var(--info) 11%, transparent);
+  color: var(--text);
+}
 .req-signal-seg.is-privacy .req-sig-ico { color: var(--intl); }
 .req-signal-seg.is-privacy:hover {
   background: color-mix(in srgb, var(--intl) 11%, transparent);
@@ -1202,3 +1207,14 @@
 .cv-toolcall-name { margin-bottom: 3px; color: var(--text-3); font-size: 11.5px; }
 .cv-pre { max-height: 220px; font-size: 11px; }
 .cv-parse-empty { color: var(--text-3); font-size: 12px; }
+
+/* ─── 请求详情全屏模式 ─── */
+body.has-titlebar [data-slot='dialog-content'].req-detail-fullscreen {
+  top: var(--titlebar-h);
+  height: calc(100dvh - var(--titlebar-h));
+  max-height: calc(100dvh - var(--titlebar-h));
+}
+.req-detail-fullscreen .cv-msg { max-width: 86%; }
+.req-detail-fullscreen .cv-tool { max-width: 92%; }
+.req-detail-fullscreen .cv-msg.md-body .md-pre,
+.req-detail-fullscreen .cv-pre { max-height: 58vh; }

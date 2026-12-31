@@ -62,6 +62,7 @@ pub mod assistant_images;
 // 本机接入的管理面，以及对外运行时端点（Skill / MCP / REST）。上游配置与
 // 编排在 `core::tool_services`，见那两个文件模块头
 pub mod tools;
+pub mod transcriptions;
 pub mod tts;
 pub mod tools_custom;
 pub mod tool_runtime;
@@ -183,6 +184,7 @@ pub mod prompt;
 pub mod privacy;
 pub mod prompt_rules;
 pub mod protocol;
+mod queued_sse;
 // `/v1/responses` 的 WebSocket 入口：复用 POST handler 产出的 SSE 帧，
 // 连接内补齐 `previous_response_id`，见该文件模块头
 pub mod responses_ws;

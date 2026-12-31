@@ -4,15 +4,13 @@ import type { PluginTranslate } from './plugins-store'
 import { scriptPublisher, type ScriptPublisherInfo } from './plugins-filters'
 
 export function scriptSourceLabel(item: ScriptPublisherInfo, t: PluginTranslate, compact = false): string {
-  switch (scriptPublisher(item)) {
-    case 'official': return compact ? t('官方') : t('Magpie 官方')
-    case 'recommended': return compact ? t('推荐') : t('Magpie 推荐')
-    default: return compact ? t('社区') : t('Magpie 社区')
-  }
+  return scriptPublisher(item) === 'official'
+    ? (compact ? t('官方') : t('Magpie 官方'))
+    : (compact ? t('社区') : t('Magpie 社区'))
 }
 
 export function scriptOfficialBadge(item: ScriptPublisherInfo): boolean {
-  return scriptPublisher(item) !== 'third-party'
+  return scriptPublisher(item) === 'official'
 }
 
 /** 这个已安装插件有没有新版本（后台那份检查结果；没检查到就没有）。 */
@@ -65,7 +63,7 @@ export function recommendationKey(item: ScriptRecommendation): string {
 
 export function isRecommendationInstalled(item: ScriptRecommendation, packages: ScriptPackage[]): boolean {
   return packages.some(pack => {
-    if (pack.name !== item.name || pack.source?.kind === 'local') return false
+    if (pack.name !== item.name || pack.source?.kind === 'local' || pack.source?.kind === 'uploaded') return false
     if (pack.source?.kind === 'github') return Boolean(item.repository && pack.source.repository.toLowerCase() === item.repository.toLowerCase())
     if (pack.source?.kind === 'magpie') return scriptPublisher(item) !== 'third-party'
     return !item.source?.startsWith('github:')
@@ -137,6 +135,7 @@ export function matchesRecommendedPlugin(item: ScriptRecommendation, query: stri
 
 export function reinstallSource(pack: ScriptPackage): string {
   if (pack.source?.kind === 'local') return `file:${pack.source.path}`
+  if (pack.source?.kind === 'uploaded') return ''
   if (pack.source?.kind === 'github') return `github:${pack.source.repository}`
   if (pack.source?.kind === 'magpie') return `magpie:${pack.name}`
   return pack.name

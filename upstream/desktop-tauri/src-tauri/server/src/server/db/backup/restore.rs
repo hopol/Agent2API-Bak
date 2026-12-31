@@ -136,6 +136,8 @@ pub(super) fn import(
     access::load_refresh_tokens();
     access::clear_access_tokens();
     access::load_ip_blacklist();
+    access::load_ip_whitelist();
+    access::load_safe_entry();
     drop(suppression);
     let safety_name = safety
         .file_name()

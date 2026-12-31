@@ -76,6 +76,14 @@ pub(super) fn prepare(
     degraded: bool,
 ) -> Result<super::payload::SendBody<'static>, GatewayError> {
     let mut body = native.routed(ctx.body);
+    if native.protocol == WireProtocol::Chat
+        && super::stop_normalize::normalize_stop_in_place(&mut body)
+    {
+        crate::server::logging::verbose(
+            "[Upstream]",
+            &format!("停止词形态归一：已将原生 Chat 顶层 stop 整理为上游兼容形态 provider={provider}"),
+        );
+    }
     if ctx.compact_routed || ctx.title_routed {
         crate::server::core::compact_routing::parameters::clear_source_reasoning(&mut body);
     }
@@ -133,21 +141,24 @@ pub(super) fn prepare(
                 degraded,
             );
         }
+        let sanitize_options = ctx.sanitize.options();
         if ctx.sanitize.applies_to(provider) {
-            if let Some((next, hits)) = crate::server::core::sanitize::sanitize_native_body(
+            if let Some((next, hits)) = crate::server::core::sanitize::sanitize_native_body_with_options(
                 &body,
                 native.protocol,
                 &ctx.sanitize.rules,
+                sanitize_options,
             ) {
                 body = next;
                 ctx.telemetry.note_sensitive_hits(&hits);
             }
         }
         if let Some(plugin_rules) = ctx.sanitize.plugin_rules_for(provider) {
-            if let Some((next, hits)) = crate::server::core::sanitize::sanitize_native_body(
+            if let Some((next, hits)) = crate::server::core::sanitize::sanitize_native_body_with_options(
                 &body,
                 native.protocol,
                 &plugin_rules,
+                sanitize_options,
             ) {
                 body = next;
                 ctx.telemetry.note_sensitive_hits(&hits);

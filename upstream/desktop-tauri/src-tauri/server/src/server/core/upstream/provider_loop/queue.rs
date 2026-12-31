@@ -184,7 +184,7 @@ pub(super) async fn attempt_queue(
             return Err(last_error.unwrap_or_else(upstream::replay_guard::blocked_error));
         }
         let attempt_key = target.attempt_key().unwrap_or_default();
-        let selected_model = target.account.as_ref().and_then(crate::server::core::routing_groups::candidate_model)
+        let selected_model = target.account.as_ref().and_then(crate::server::core::routing_groups::candidate_cache_model)
             .map(str::to_string).unwrap_or_else(|| model.clone());
         budget.model = selected_model.clone();
         // ── 自定义提供商的分流（第二阶段；与下面的 is_stateful 同形状）──
@@ -230,6 +230,7 @@ pub(super) async fn attempt_queue(
                         note_context_failover(&mut context_failover_floor, &failed_target, &cooldown_keys, &error);
                         last_error = Some(error); continue 'accounts;
                     }
+                    ctx.telemetry.record_capture_error(&error, budget.used().max(tried_ids.len()), true);
                     return Err(error);
 
                 }
@@ -263,6 +264,13 @@ pub(super) async fn attempt_queue(
             )
             .with_code("tts_not_supported"));
         }
+        if ctx.transcription {
+            return Err(GatewayError::with_status(
+                501,
+                "该提供商尚未声明语音转写能力（ASR），请改用自定义提供商的 Transcription 协议",
+            )
+            .with_code("transcription_not_supported"));
+        }
         // 查表与租约登记原子完成；切换期间等待新执行体，不消耗上游重试预算。
         let ready = crate::server::core::providers::adapter::adapter_by_id_ready(&target.provider);
         let adapter_handle = if let Some(token) = ctx.telemetry.cancel_token() {
@@ -284,6 +292,7 @@ pub(super) async fn attempt_queue(
         let provider_id = adapter.provider_id();
         let subscription_native = ctx.native.filter(|native| ctx.images.is_none()
             && !ctx.tts
+            && !ctx.transcription
             && crate::server::core::providers::subscriptions::native_protocol(provider_id) == Some(native.protocol));
         // 没有「按家重置预算」这一步了：两份预算都在循环外开好、整份请求共用
         // （理由见上面的注释）。`provider_id` 仍然要取 —— 下面的发送体缓存、
@@ -347,7 +356,7 @@ pub(super) async fn attempt_queue(
                         );
                         return Err(cancellation::cancelled_error());
                     }
-                    if matches!(error.code.as_deref(), Some("plugin_busy" | "gateway_busy" | "account_busy" | "plugin_resource_limit"
+                    if matches!(error.code.as_deref(), Some("plugin_busy" | "gateway_busy" | "account_busy" | "account_queue_full" | "gateway_shutting_down" | "plugin_resource_limit"
                         | "plugin_protocol_error" | "plugin_trap" | "plugin_response_started" | "web_tools_invalid_request")) {
                         upstream::error_policy_finish::forget_sticky(service, ctx, sticky, Some(&attempt_key));
                         return Err(error);
@@ -376,6 +385,7 @@ pub(super) async fn attempt_queue(
                         note_context_failover(&mut context_failover_floor, &failed_target, &cooldown_keys, &error);
                         last_error = Some(error); continue 'accounts;
                     }
+                    ctx.telemetry.record_capture_error(&error, budget.used().max(tried_ids.len()), true);
                     return Err(error);
 
                 }

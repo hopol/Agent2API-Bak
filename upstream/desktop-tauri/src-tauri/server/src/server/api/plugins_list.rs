@@ -171,7 +171,7 @@ fn compute_store_counts(
             }
         }
     }
-    let (magpie_total, magpie_official, magpie_recommended, magpie_community) =
+    let (magpie_total, magpie_official, magpie_community) =
         plugin_host::script::store_counts();
     let agent2api_total = agent2api_official + agent2api_community;
     let total = agent2api_total + magpie_total + custom_total;
@@ -183,7 +183,8 @@ fn compute_store_counts(
             "agent2apiCommunity": agent2api_community,
             "magpieTotal": magpie_total,
             "magpieOfficial": magpie_official,
-            "magpieRecommended": magpie_recommended,
+            // 保留 0 值兼容未升级的旧客户端，避免其对 undefined 做数值运算得到 NaN。
+            "magpieRecommended": 0,
             "magpieCommunity": magpie_community,
             "customTotal": custom_total,
         }),
@@ -293,6 +294,7 @@ fn build_installed_list(
     result["target"] = json!(plugin_host::host_target());
     result["protocol"] = json!(agent2api_provider_protocol::PROTOCOL_VERSION);
     result["maxPackBytes"] = json!(MAX_PACK_BYTES);
+    result["maxScriptPackBytes"] = json!(plugin_host::script::MAX_PACKAGE_BYTES);
     result["supportsPackPreview"] = json!(true);
     result["pluginsDir"] = json!(plugin_host::plugins_dir_display());
     result["updates"] = updates;
@@ -353,6 +355,7 @@ fn build_scoped_list(
         "meta" => Some(finalize_conditional(
             json!({
                 "maxPackBytes": MAX_PACK_BYTES,
+                "maxScriptPackBytes": plugin_host::script::MAX_PACKAGE_BYTES,
                 "supportsPackPreview": true,
             }),
             expected_rev,
@@ -380,6 +383,7 @@ pub(super) fn build_list_response(store: AccountStore, query: ListQuery) -> Valu
     result["target"] = json!(plugin_host::host_target());
     result["protocol"] = json!(agent2api_provider_protocol::PROTOCOL_VERSION);
     result["maxPackBytes"] = json!(MAX_PACK_BYTES);
+    result["maxScriptPackBytes"] = json!(plugin_host::script::MAX_PACKAGE_BYTES);
     result["supportsPackPreview"] = json!(true);
     result["pluginsDir"] = json!(plugin_host::plugins_dir_display());
     result["updates"] = merge_updates(&packs, &catalog, &states);

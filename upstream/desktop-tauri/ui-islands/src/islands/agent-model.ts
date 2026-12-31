@@ -1,6 +1,5 @@
 import { t } from '../i18n'
 import { newId } from '../../../ui-shared/ids'
-import { catalogModel, type CatalogModel } from './agent-catalog'
 import type { AgentClient, AgentModel, AgentOperation, AgentProfile } from './agent-types'
 import { modelFields, modelLevels } from './agent-model-config'
 
@@ -24,6 +23,7 @@ export function protocolLabel(value: string): string {
 export function gatewayUrlFor(clientId: string, gateway: string, protocol: string): string {
   const base = gateway.replace(/\/+$/, '')
   if (clientId === 'claude-desktop') return `${base}/claude-desktop`
+  if (clientId === 'hermes') return protocol === 'anthropic' ? `${base}/hermes` : `${base}/hermes/v1`
   if (protocol === 'gemini') return clientId === 'zcode' ? `${base}/v1beta` : base
   return protocol === 'anthropic' ? base : `${base}/v1`
 }
@@ -159,38 +159,5 @@ export function selectProfileModels(profile: AgentProfile, models: AgentModel[])
     model: selected,
     effort: selected === profile.model ? profile.effort : '',
     ...(Object.values(profile.claudeModels).some(Boolean) ? { claudeModels: syncClaudeTiers(profile.claudeModels, profile.model, selected) } : {}),
-  }
-}
-
-export function fillDefaultProfile(client: AgentClient, profile: AgentProfile, catalog: CatalogModel[], preferred: string): AgentProfile {
-  if (client.supportsModels && profile.models.length) {
-    return {
-      ...profile,
-      models: profile.models.map(model => {
-        const known = catalog.find(item => item.id === model.id)
-        if (!known) return model
-        const inferred = catalogModel(client, known, profile.protocol)
-        return {
-          ...model,
-          name: model.name === model.id ? inferred.name : model.name,
-          contextWindow: model.contextWindow ?? inferred.contextWindow,
-          maxOutputTokens: model.maxOutputTokens ?? inferred.maxOutputTokens,
-          supportsTools: model.supportsTools ?? inferred.supportsTools,
-          supportsImages: model.supportsImages ?? inferred.supportsImages,
-          supportsVideo: model.supportsVideo ?? inferred.supportsVideo,
-          supportsReasoning: model.supportsReasoning ?? inferred.supportsReasoning,
-          reasoningLevels: [...new Set([...inferred.reasoningLevels, ...model.reasoningLevels])],
-        }
-      }),
-    }
-  }
-  const selected = catalog.find(model => model.id === profile.model) || catalog.find(model => model.id === preferred)
-    || catalog.find(model => model.supportsTools === true) || catalog[0]
-  if (!selected) return profile
-  return {
-    ...profile,
-    model: selected.id,
-    ...(client.supportsModels ? { models: [catalogModel(client, selected, profile.protocol)] } : {}),
-    ...(client.id === 'claude-code' ? { claudeModels: syncClaudeTiers(profile.claudeModels, profile.model, selected.id) } : {}),
   }
 }

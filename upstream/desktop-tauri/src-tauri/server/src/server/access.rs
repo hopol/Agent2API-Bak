@@ -43,8 +43,10 @@ use crate::server::logging;
 
 pub(crate) mod diagnostics;
 pub mod ip_blacklist;
+pub mod ip_whitelist;
 pub mod local_session;
 pub(crate) mod login_source;
+pub mod safe_entry;
 
 /// 会话 cookie 名：**一枚装两段**（`agent2api-panel=<access>.<refresh>`）。
 ///
@@ -108,6 +110,16 @@ pub fn load_ip_blacklist() {
     ip_blacklist::load();
 }
 
+/// 启动或整库恢复时载入 IP 白名单配置与规则。
+pub fn load_ip_whitelist() {
+    ip_whitelist::load();
+}
+
+/// 启动或整库恢复时载入管理面板登录安全入口配置。
+pub fn load_safe_entry() {
+    safe_entry::load();
+}
+
 const KV_ADMIN_KEY: &str = "panelAdmin";
 const KV_TOKENS_KEY: &str = "panelTokens";
 /// access 会话表（只存 sha256，见 `AccessRecord`）。⚠️ 新增键必须同时登记进
@@ -136,7 +148,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn sha256_hex(value: &str) -> String {
+pub(crate) fn sha256_hex(value: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(value.as_bytes());
@@ -439,11 +451,16 @@ pub fn verify_admin_password(password: &str) -> bool {
     store_admin().is_some_and(|expected| verify_credentials(&expected.0, password, &expected))
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    // 先对两端做 SHA-256 摘要，再按定长 32 字节异或比对，避免通过早退暴露长度差异。
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    let mut diff = 0u8;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= x ^ y;
     }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    diff == 0
 }
 
 // ── access token（短效，库里只存 sha256）──────────────────────
@@ -489,9 +506,15 @@ pub fn kv_get(key: &str) -> Option<String> {
         conn.query_row(
             "SELECT value FROM kv WHERE key = ?1",
             rusqlite::params![key],
-            |row| row.get::<_, String>(0),
+            |row| {
+                let value_ref = row.get_ref(0)?;
+                Ok(crate::server::db::decode_kv_value_ref(value_ref)
+                    .ok()
+                    .flatten())
+            },
         )
         .ok()
+        .flatten()
     })
     .flatten()
 }

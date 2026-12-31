@@ -436,6 +436,9 @@ pub struct RetryEvent {
     /// 退避时长（毫秒）
     #[serde(rename = "delayMs", default)]
     pub delay_ms: u64,
+    /// 触发重试时的上游原始错误摘要
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// `attempts` 的 serde 默认值（载入缺该字段的旧行时按 1 次算）
@@ -792,10 +795,18 @@ impl NewRequestEntry {
                         .retries
                         .into_iter()
                         .filter(|retry| !retry.reason.trim().is_empty())
-                        .map(|retry| RetryEvent {
-                            reason: retry.reason.trim().to_string(),
-                            status: retry.status,
-                            delay_ms: retry.delay_ms,
+                        .map(|retry| {
+                            let reason = retry.reason.trim().to_string();
+                            let error = retry
+                                .error
+                                .map(|text| text.trim().to_string())
+                                .filter(|text| !text.is_empty() && text != &reason);
+                            RetryEvent {
+                                reason,
+                                status: retry.status,
+                                delay_ms: retry.delay_ms,
+                                error,
+                            }
                         })
                         .collect(),
                     // notice 空串收敛成 None，理由同 error
@@ -895,7 +906,7 @@ fn stored_route(route: Value, keep_full: bool) -> Value {
         "scope", "strategy", "sticky", "priority", "stickyHit", "picked", "pickedCandidate",
         "sessionId", "stickyId", "sessionSource",
         "orderedTotal", "blockedTotal", "queuedTotal", "blockedByReason",
-        "localQueueWaitMs", "localQueueReason",
+        "localQueueWaitMs", "localQueueReason", "localQueueOutcome",
         "visionCompatibility", "compactRoute", "titleRoute", "errorPolicyConfig", "parallel",
         "serviceTier",
     ] {
@@ -1426,6 +1437,7 @@ pub(super) struct RequestListRow {
     pub upstream_request_id: String,
     pub service_tier_json: String,
     pub client_ip: String,
+    pub local_queue_wait_ms: Option<i64>,
 }
 
 #[cfg(test)]

@@ -59,6 +59,8 @@ export type RequestEntry = {
   clientUserAgent?: string
   isTest?: boolean
   phase?: string; phaseElapsedMs?: number | null; phaseStartedAt?: number | null
+  queueKind?: string; queuePosition?: number | null; queueTotal?: number | null
+  queueWaitMs?: number | null; queueReason?: string
   client?: string
   clientIp?: string
   clientLabel?: string
@@ -209,10 +211,31 @@ function stopRowClick(event: React.MouseEvent): void {
   event.stopPropagation()
 }
 
+function QueueClockIcon({ size = 11 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox='0 0 16 16'
+      fill='none'
+      stroke='currentColor'
+      strokeWidth='1.7'
+      strokeLinecap='round'
+      strokeLinejoin='round'
+      aria-hidden='true'
+      className='req-sig-ico'
+    >
+      <circle cx='8' cy='8' r='5.6' />
+      <path d='M8 4.9V8l2.2 1.4' />
+    </svg>
+  )
+}
+
 type ProcessSignalItem = {
-  key: 'retry' | 'privacy' | 'sensitive'
+  key: 'retry' | 'queue' | 'privacy' | 'sensitive'
   hoverKind: 'chain' | 'privacy' | 'sensitive'
-  iconKind: SignalIconKind
+  iconKind?: SignalIconKind
+  iconNode?: React.ReactNode
   shortWord: string
   displayCount: number
   compactCount: number
@@ -244,6 +267,8 @@ function UnifiedStatusProcessCell({ entry }: { entry: RequestEntry }) {
   const attempts = Number(entry.attempts) || 1
   const showRetry = Boolean(entry.hasProcessFacts ?? shared().wbRequestHover?.hasProcessFacts?.(entry) ?? attempts > 1)
   const retryCount = attempts > 1 ? attempts : (Number(entry.internalRetries) || countRetries(entry))
+  const queueMs = Number(entry.queueWaitMs) || 0
+  const hasQueueWait = Number.isFinite(queueMs) && queueMs > 0
 
   const sensHits = Array.isArray(entry.sensitiveHits) ? entry.sensitiveHits : []
   const hasSensitive = Boolean(entry.hasSensitiveHits ?? sensHits.length > 0)
@@ -338,6 +363,17 @@ function UnifiedStatusProcessCell({ entry }: { entry: RequestEntry }) {
       ariaLabel: retryCount > 1 ? t('重试 {n} 轮', { n: retryCount }) : t('触发重试'),
       toneClass: 'is-warn',
     })
+  } else if (!running && hasQueueWait && !showRetry) {
+    actions.push({
+      key: 'queue',
+      hoverKind: 'chain',
+      iconNode: <QueueClockIcon size={11} />,
+      shortWord: t('排队'),
+      displayCount: 1,
+      compactCount: 1,
+      ariaLabel: t('排队 {time}', { time: formatDurationCompact(queueMs) }),
+      toneClass: 'is-info',
+    })
   }
   if (hasPrivacy && !mergeBlockIntoStatus && privAction) {
     const isWarn = privAction === 'warn'
@@ -381,7 +417,7 @@ function UnifiedStatusProcessCell({ entry }: { entry: RequestEntry }) {
             aria-label={actions[0].ariaLabel}
             onClick={stopRowClick}
           >
-            <ProcessSignalIcon kind={actions[0].iconKind} size={11} />
+            {actions[0].iconNode ?? (actions[0].iconKind ? <ProcessSignalIcon kind={actions[0].iconKind} size={11} /> : null)}
             <span className='req-sig-word'>{actions[0].shortWord}</span>
             {actions[0].displayCount > 1 ? <span className='req-sig-num'>{actions[0].displayCount}</span> : null}
           </button>
@@ -398,7 +434,7 @@ function UnifiedStatusProcessCell({ entry }: { entry: RequestEntry }) {
               aria-label={item.ariaLabel}
               onClick={stopRowClick}
             >
-              <ProcessSignalIcon kind={item.iconKind} size={11} />
+              {item.iconNode ?? (item.iconKind ? <ProcessSignalIcon kind={item.iconKind} size={11} /> : null)}
               <span className='req-sig-num'>{item.compactCount}</span>
             </button>
           ))}
@@ -648,8 +684,11 @@ export const RequestCell = React.memo(function RequestCell({
       const totalMs = Math.max(0, Number(entry.durationMs) || 0)
       const firstTone = !failed ? ttftTone(entry.firstResponseMs) : ''
       const showFirst = !failed && (streamState === 'stream' || Boolean(first))
+      const queueMs = Number(entry.queueWaitMs) || 0
+      const hasQueueWait = Number.isFinite(queueMs) && queueMs > 0
       const tipLines = [
         `${t('总耗时')}：${formatDurationExact(entry.durationMs)}`,
+        hasQueueWait ? `${t('本地排队')}：${formatDurationExact(queueMs)}` : '',
         first ? `${t('首字响应')}：${formatDurationExact(entry.firstResponseMs)}` : '',
       ].filter(Boolean)
       return (

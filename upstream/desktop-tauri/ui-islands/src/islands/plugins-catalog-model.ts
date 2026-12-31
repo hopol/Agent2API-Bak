@@ -71,8 +71,13 @@ export function usePluginsCatalogModel({
         ? communityWasmAll.find(item => item.id === detailsStore.id) || detailsStore
         : storeById.get(detailsStore.id) || detailsStore)
     : null
-  const detailsInstallable = Boolean(detailsItem?.version && !detailsItem.error
-    && detailsItem.platforms.some(platform => platform.target === 'wasm32-unknown-unknown'))
+  const detailsInstallable = Boolean(
+    detailsItem?.version
+    && !detailsItem.error
+    && detailsItem.hostCompatible !== false
+    && !detailsItem.upgradeAppRequired
+    && detailsItem.platforms.some(platform => platform.target === 'wasm32-unknown-unknown'),
+  )
 
   const unpublishedCount = React.useMemo(
     () => (!storeLoaded && payload?.scope === 'installed' && typeof payload.unpublishedStoreCount === 'number'
@@ -134,6 +139,7 @@ export function usePluginsCatalogModel({
   const providerCounts = React.useMemo(() => {
     const summary = !storeLoaded && payload?.scope === 'installed' ? payload.providerStoreCounts : undefined
     if (!summary) return computedProviderCounts
+    const summaryMagpieOfficial = summary.magpieOfficial + (summary.magpieRecommended || 0)
     return {
       ...computedProviderCounts,
       total: Math.max(computedProviderCounts.total, summary.total),
@@ -141,8 +147,7 @@ export function usePluginsCatalogModel({
       agent2apiOfficial: Math.max(computedProviderCounts.agent2apiOfficial, summary.agent2apiOfficial),
       agent2apiCommunity: Math.max(computedProviderCounts.agent2apiCommunity, summary.agent2apiCommunity),
       magpieTotal: Math.max(computedProviderCounts.magpieTotal, summary.magpieTotal),
-      magpieOfficial: Math.max(computedProviderCounts.magpieOfficial, summary.magpieOfficial),
-      magpieRecommended: Math.max(computedProviderCounts.magpieRecommended, summary.magpieRecommended),
+      magpieOfficial: Math.max(computedProviderCounts.magpieOfficial, summaryMagpieOfficial),
       magpieCommunity: Math.max(computedProviderCounts.magpieCommunity, summary.magpieCommunity),
       customTotal: Math.max(computedProviderCounts.customTotal, summary.customTotal),
     }
